@@ -1,0 +1,521 @@
+/// Core byte spans, error taxonomy (`SshConfigError`), parse rules (`ParseRule`),
+/// and zero-allocation ASCII, integer, and OpenSSH `convtime()` helpers.
+///
+/// All span, rule, and error types are compact `@derive(Copy, Eq, Show)` values
+/// (<= 32 bytes) so streaming lexers, pattern matchers, token expanders, and
+/// streaming queries execute with 0 heap allocations (`@budget(max_heap_allocs: 0)`).
+namespace ssh_config
+
+/// Maximum OpenSSH subpattern length in bytes (OpenSSH reserves 2 bytes in 1024-byte buffer).
+pub const MAX_SUBPATTERN_BYTES: u64 = 1022u64
+
+/// Maximum OpenSSH time value in seconds (`i32::MAX`, matching OpenSSH `convtime()`).
+pub const MAX_OPENSSH_TIME_SECS: u64 = 2147483647u64
+
+/// Maximum OpenSSH unsigned integer (`i32::MAX`, matching OpenSSH `readconf.c`).
+pub const MAX_OPENSSH_UINT: u64 = 2147483647u64
+
+/// Compact byte range `[start, end)` within a source buffer (16 bytes).
+@derive(Copy, Eq, Show)
+pub struct Range {
+    pub start: u64
+    pub end: u64
+}
+
+/// Construct a new [[Range]].
+@inline(always)
+pub fn Range.new(start: u64, end: u64) -> Range {
+    Range { start: start, end: end }
+}
+
+/// Construct an empty [[Range]] at `offset`.
+@inline(always)
+pub fn Range.empty(offset: u64) -> Range {
+    Range { start: offset, end: offset }
+}
+
+/// Byte length of the range.
+@inline(always)
+pub fn Range.len(r: Range) -> u64 {
+    if r.end > r.start { r.end - r.start } else { 0u64 }
+}
+
+/// Return `true` when the range is empty.
+@inline(always)
+pub fn Range.is_empty(r: Range) -> bool {
+    r.end <= r.start
+}
+
+/// Borrow the byte slice covered by `r` inside `data`.
+@inline(always)
+pub fn Range.slice(r: Range, data: [u8]) -> [u8] from { data } {
+    let n: u64 = data.len()
+    let a: u64 = if r.start <= n { r.start } else { n }
+    let b: u64 = if r.end <= n { r.end } else { n }
+    if b <= a { data[a..a] } else { data[a..b] }
+}
+
+/// Parsing rule controlling how unknown keywords are handled.
+@derive(Copy, Eq, Show)
+pub struct ParseRule {
+    /// When `false` (`ParseRule.strict()`), unknown keywords fail with `UnknownField`
+    /// unless explicitly listed in `IgnoreUnknown`.
+    /// When `true` (`ParseRule.allow_unknown_fields()`), unknown keywords are stored
+    /// in `HostParams.ignored_fields`.
+    pub allow_unknown_fields: bool
+}
+
+/// Reject unknown keywords unless listed in `IgnoreUnknown` (matches `ParseRule::STRICT`).
+@inline
+pub fn ParseRule.strict() -> ParseRule {
+    ParseRule { allow_unknown_fields: false }
+}
+
+/// Preserve unknown keywords in `ignored_fields` (matches `ParseRule::ALLOW_UNKNOWN_FIELDS`).
+@inline
+pub fn ParseRule.allow_unknown_fields() -> ParseRule {
+    ParseRule { allow_unknown_fields: true }
+}
+
+/// Default parse rule (`ParseRule.strict()`).
+@inline
+pub fn ParseRule.default() -> ParseRule {
+    ParseRule.strict()
+}
+
+/// Recoverable errors produced while lexing, parsing, matching, or expanding SSH configs.
+@derive(Copy, Eq, Show)
+pub enum SshConfigError {
+    /// Input contained invalid UTF-8 at byte `offset`.
+    InvalidUtf8 { pub offset: u64 }
+    /// Expected a boolean (`yes`/`no`/`true`/`false`).
+    ExpectedBoolean { pub line: u64 }
+    /// Expected a valid TCP port number (`0..=65535`).
+    ExpectedPort { pub line: u64 }
+    /// Expected a non-negative integer (`0..=2147483647`).
+    ExpectedUnsigned { pub line: u64 }
+    /// Expected an OpenSSH time value (`none`, `90`, `5m`, `1h30m`).
+    ExpectedTime { pub line: u64 }
+    /// Expected a non-empty algorithm list (`alg1,alg2`, `+...`, `-...`, `^...`).
+    ExpectedAlgorithms { pub line: u64 }
+    /// Expected a file path argument.
+    ExpectedPath { pub line: u64 }
+    /// Unclosed or mismatched double quotes.
+    InvalidQuotes { pub line: u64, pub offset: u64 }
+    /// Malformed `LocalForward`, `RemoteForward`, or `DynamicForward` specification.
+    InvalidForward { pub line: u64 }
+    /// Directive was missing a required argument.
+    MissingArgument { pub line: u64 }
+    /// A `Match` criterion requiring an argument had none or an empty argument.
+    MissingMatchArgument { pub line: u64 }
+    /// `Match all` was not alone or second-and-last on its `Match` line.
+    MatchAllNotAlone { pub line: u64 }
+    /// Unrecognized `Match` criterion.
+    UnsupportedMatchCriterion { pub line: u64 }
+    /// Invalid CIDR network list in `Match localnetwork`.
+    InvalidLocalNetwork { pub line: u64 }
+    /// Unknown directive encountered in strict mode.
+    UnknownField { pub line: u64, pub key: Range }
+    /// Invalid or unexpected argument value for a known directive.
+    UnsupportedValue { pub line: u64 }
+    /// A `~` or `~/` path required `home_dir`, which was not configured.
+    HomeNotFound { pub line: u64 }
+    /// Caller-supplied fixed scratch buffer was too small.
+    BufferTooSmall { pub needed: u64, pub capacity: u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation ASCII / UTF-8 / numeric helpers
+// ---------------------------------------------------------------------------
+
+/// Return `true` if `b` is horizontal ASCII whitespace (`' '` or `'\t'`).
+@inline(always)
+pub fn is_hspace(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8
+}
+
+/// Return `true` if `b` is ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`, `'\x0B'`, `'\x0C'`).
+@inline(always)
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Du8 || b == 0x0Au8 || b == 0x0Bu8 || b == 0x0Cu8
+}
+
+/// Lowercase a single ASCII byte (`'A'..'Z'` -> `'a'..'z'`).
+@inline(always)
+pub fn ascii_lower(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+/// Return `true` if `b` is an ASCII digit (`'0'..'9'`).
+@inline(always)
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 0x30u8 && b <= 0x39u8
+}
+
+/// Return `true` if `b` is an ASCII hex digit (`0-9`, `a-f`, `A-F`).
+@inline(always)
+pub fn is_ascii_hexdigit(b: u8) -> bool {
+    (b >= 0x30u8 && b <= 0x39u8)
+        || (b >= 0x61u8 && b <= 0x66u8)
+        || (b >= 0x41u8 && b <= 0x46u8)
+}
+
+/// Return `true` if `b` is an ASCII alphanumeric byte or `'_'`.
+@inline(always)
+pub fn is_env_name_byte(b: u8) -> bool {
+    (b >= 0x30u8 && b <= 0x39u8)
+        || (b >= 0x41u8 && b <= 0x5Au8)
+        || (b >= 0x61u8 && b <= 0x7Au8)
+        || b == 0x5Fu8
+}
+
+/// Zero-allocation byte-for-byte equality between two byte slices.
+@inline
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation ASCII case-insensitive equality between two byte slices.
+@inline
+pub fn eq_ignore_ascii_case(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Trim ASCII whitespace on both ends of `data[start..end)` returning a [[Range]].
+@inline
+pub fn trim_range(data: [u8], start: u64, end: u64) -> Range {
+    let a: u64 = start
+    let b: u64 = end
+    while a < b && is_ascii_ws(data[a]) {
+        a += 1u64
+    }
+    while b > a && is_ascii_ws(data[b - 1u64]) {
+        b -= 1u64
+    }
+    Range { start: a, end: b }
+}
+
+/// Trim ASCII whitespace on both ends of a byte slice (zero allocations).
+@inline
+pub fn trim_bytes(b: [u8]) -> [u8] from { b } {
+    let r: Range = trim_range(b, 0u64, b.len())
+    r.slice(b)
+}
+
+/// Return `true` if `haystack` contains byte `needle`.
+@inline
+pub fn bytes_contains_byte(haystack: [u8], needle: u8) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = haystack.len()
+    while i < n {
+        if haystack[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Find the first index of `needle` inside `haystack` starting at `from`, or `.None`.
+@inline
+pub fn bytes_find_byte(haystack: [u8], needle: u8, from: u64) -> Option<u64> {
+    let i: u64 = from
+    let n: u64 = haystack.len()
+    while i < n {
+        if haystack[i] == needle {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Find the last index of `needle` inside `haystack`, or `.None`.
+@inline
+pub fn bytes_rfind_byte(haystack: [u8], needle: u8) -> Option<u64> {
+    let i: u64 = haystack.len()
+    while i > 0u64 {
+        i -= 1u64
+        if haystack[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Parse an ASCII boolean (`yes`/`true` -> `true`, `no`/`false` -> `false`, case-insensitive).
+@inline
+pub fn parse_ascii_bool(b: [u8]) -> Option<bool> {
+    if eq_ignore_ascii_case(b, "yes") || eq_ignore_ascii_case(b, "true") {
+        .Some(true)
+    } else if eq_ignore_ascii_case(b, "no") || eq_ignore_ascii_case(b, "false") {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Parse an unsigned ASCII decimal `u16` (`0..=65535`).
+@inline
+pub fn parse_ascii_u16(b: [u8]) -> Option<u16> {
+    let n: u64 = b.len()
+    if n == 0u64 || n > 5u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let ch: u8 = b[i]
+        if !is_ascii_digit(ch) {
+            return .None
+        }
+        acc = acc * 10u64 + (ch - 0x30u8).to_u64()
+        if acc > 65535u64 {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(acc.to_u16())
+}
+
+/// Parse an unsigned ASCII decimal `u64` bounded by `max_val`.
+@inline
+pub fn parse_ascii_u64_bounded(b: [u8], max_val: u64) -> Option<u64> {
+    let n: u64 = b.len()
+    if n == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let ch: u8 = b[i]
+        if !is_ascii_digit(ch) {
+            return .None
+        }
+        let d: u64 = (ch - 0x30u8).to_u64()
+        if acc > (max_val - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+/// Parse a decimal, `0x`/`0X` hex, or leading-`0` octal `u32` (C `strtol(..., 0)`).
+pub fn parse_c_u32(b: [u8]) -> Option<u32> {
+    let n: u64 = b.len()
+    if n == 0u64 {
+        return .None
+    }
+    if n >= 3u64 && b[0u64] == 0x30u8 && (b[1u64] == 0x78u8 || b[1u64] == 0x58u8) {
+        let acc: u64 = 0u64
+        let i: u64 = 2u64
+        while i < n {
+            let c: u8 = b[i]
+            let d: u64 = if c >= 0x30u8 && c <= 0x39u8 {
+                (c - 0x30u8).to_u64()
+            } else if c >= 0x61u8 && c <= 0x66u8 {
+                (c - 0x61u8 + 10u8).to_u64()
+            } else if c >= 0x41u8 && c <= 0x46u8 {
+                (c - 0x41u8 + 10u8).to_u64()
+            } else {
+                return .None
+            }
+            if acc > (0xFFFF_FFFFu64 - d) / 16u64 {
+                return .None
+            }
+            acc = acc * 16u64 + d
+            i += 1u64
+        }
+        return .Some(acc.to_u32())
+    }
+    if n > 1u64 && b[0u64] == 0x30u8 {
+        let acc: u64 = 0u64
+        let i: u64 = 1u64
+        while i < n {
+            let c: u8 = b[i]
+            if c < 0x30u8 || c > 0x37u8 {
+                return .None
+            }
+            let d: u64 = (c - 0x30u8).to_u64()
+            if acc > (0xFFFF_FFFFu64 - d) / 8u64 {
+                return .None
+            }
+            acc = acc * 8u64 + d
+            i += 1u64
+        }
+        return .Some(acc.to_u32())
+    }
+    let .Some(v) = parse_ascii_u64_bounded(b, 0xFFFF_FFFFu64) else {
+        return .None
+    }
+    .Some(v.to_u32())
+}
+
+/// Convert an OpenSSH time string to whole seconds, matching OpenSSH `convtime()`
+/// and `ssh2-config`'s `SshConfigParser::convert_time`.
+///
+/// Accepts components of `<digits>[.<digits>][s|m|h|d|w]` (case-insensitive units).
+/// Only seconds (with `s` or no unit) may have a fractional part, and at most one
+/// seconds component may appear. Rejects totals exceeding `i32::MAX` (`2147483647`).
+pub fn parse_openssh_time_secs(b: [u8]) -> Option<u64> {
+    let n: u64 = b.len()
+    if n == 0u64 {
+        return .None
+    }
+    let pos: u64 = 0u64
+    let total: u64 = 0u64
+    let seen_seconds: bool = false
+
+    while pos < n {
+        let num_start: u64 = pos
+        let dot_count: u64 = 0u64
+        let int_part: u64 = 0u64
+        let digits_before_dot: u64 = 0u64
+        let digits_after_dot: u64 = 0u64
+
+        while pos < n && (is_ascii_digit(b[pos]) || b[pos] == 0x2Eu8) {
+            let ch: u8 = b[pos]
+            if ch == 0x2Eu8 {
+                dot_count += 1u64
+                if dot_count > 1u64 {
+                    return .None
+                }
+            } else if dot_count == 0u64 {
+                digits_before_dot += 1u64
+                let d: u64 = (ch - 0x30u8).to_u64()
+                if int_part <= MAX_OPENSSH_TIME_SECS {
+                    int_part = int_part * 10u64 + d
+                }
+            } else {
+                digits_after_dot += 1u64
+            }
+            pos += 1u64
+        }
+
+        if pos == num_start || (digits_before_dot == 0u64 && digits_after_dot == 0u64) {
+            return .None
+        }
+        // Reject trailing dot with no fractional digits (e.g. "5." or "5.s")
+        if dot_count == 1u64 && digits_after_dot == 0u64 {
+            return .None
+        }
+
+        let mult: u64 = 1u64
+        if pos >= n {
+            if seen_seconds {
+                return .None
+            }
+            seen_seconds = true
+            mult = 1u64
+        } else {
+            let u: u8 = ascii_lower(b[pos])
+            pos += 1u64
+            if u == 0x73u8 { // 's'
+                if seen_seconds {
+                    return .None
+                }
+                seen_seconds = true
+                mult = 1u64
+            } else if u == 0x6Du8 { // 'm'
+                mult = 60u64
+            } else if u == 0x68u8 { // 'h'
+                mult = 3600u64
+            } else if u == 0x64u8 { // 'd'
+                mult = 86400u64
+            } else if u == 0x77u8 { // 'w'
+                mult = 604800u64
+            } else {
+                return .None
+            }
+        }
+
+        if dot_count > 0u64 && mult > 1u64 {
+            return .None
+        }
+        if int_part > MAX_OPENSSH_TIME_SECS / mult {
+            return .None
+        }
+        let add: u64 = int_part * mult
+        if total > MAX_OPENSSH_TIME_SECS - add {
+            return .None
+        }
+        total += add
+    }
+
+    .Some(total)
+}
+
+/// Convert a validated UTF-8 byte slice into an owned `str` (lossy fallback only on bad UTF-8).
+pub fn bytes_to_str(bytes: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    out.push_bytes(bytes)
+    out.into_str_lossy()
+}
+
+/// Convert a byte slice into an ASCII-lowercased owned `str`.
+pub fn to_ascii_lowercase_str(bytes: [u8]) -> str {
+    let n: u64 = bytes.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push_byte(ascii_lower(bytes[i]))
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Write decimal representation of a `u64` into `out[pos..]` with 0 heap allocations.
+/// Returns new cursor position or fails with `BufferTooSmall`.
+pub fn write_u64_into(v: u64, mut out: [u8], pos: u64) -> u64 fails { SshConfigError } {
+    let tmp: [u8; 20] = [0u8; 20]
+    let len: u64 = 0u64
+    let cur: u64 = v
+    if cur == 0u64 {
+        tmp[0u64] = 0x30u8
+        len = 1u64
+    } else {
+        while cur > 0u64 {
+            tmp[len] = (0x30u64 + (cur % 10u64)).to_u8()
+            cur = cur / 10u64
+            len += 1u64
+        }
+    }
+    let cap: u64 = out.len()
+    if pos > cap || len > cap - pos {
+        fail SshConfigError.BufferTooSmall { needed: pos + len, capacity: cap }
+    }
+    let k: u64 = 0u64
+    while k < len {
+        out[pos + k] = tmp[len - 1u64 - k]
+        k += 1u64
+    }
+    pos + len
+}

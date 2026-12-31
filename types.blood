@@ -1,0 +1,1700 @@
+/// Complete OpenSSH `ssh_config(5)` & `ssh2-config 0.10.0` data model:
+/// typed option enums, forwarding endpoints, algorithm rules (`+`/`-`/`^`/set),
+/// OpenSSH `V_10_6_P2` default algorithms, `HostClause`, `MatchClause`,
+/// `HostParams`, and `SshConfig`.
+namespace ssh_config
+
+// ---------------------------------------------------------------------------
+// Compact @derive(Copy) Multistate & Enumerated Option Types
+// ---------------------------------------------------------------------------
+
+/// Value of `StrictHostKeyChecking`.
+@derive(Copy, Eq, Show)
+pub enum StrictHostKeyChecking {
+    Yes
+    No
+    Ask
+    AcceptNew
+}
+
+/// Parse `StrictHostKeyChecking` (`yes`/`true`, `no`/`false`/`off`, `ask`, `accept-new`).
+pub fn StrictHostKeyChecking.parse(b: [u8]) -> Option<StrictHostKeyChecking> {
+    if eq_ignore_ascii_case(b, "yes") || eq_ignore_ascii_case(b, "true") {
+        .Some(.Yes)
+    } else if eq_ignore_ascii_case(b, "no") || eq_ignore_ascii_case(b, "false") || eq_ignore_ascii_case(b, "off") {
+        .Some(.No)
+    } else if eq_ignore_ascii_case(b, "ask") {
+        .Some(.Ask)
+    } else if eq_ignore_ascii_case(b, "accept-new") {
+        .Some(.AcceptNew)
+    } else {
+        .None
+    }
+}
+
+/// Canonical OpenSSH string representation of `StrictHostKeyChecking`.
+pub fn StrictHostKeyChecking.as_str(v: StrictHostKeyChecking) -> str {
+    match v {
+        .Yes => "yes",
+        .No => "no",
+        .Ask => "ask",
+        .AcceptNew => "accept-new",
+    }
+}
+
+/// Value of `AddressFamily`.
+@derive(Copy, Eq, Show)
+pub enum AddressFamily {
+    Inet
+    Inet6
+    Any
+}
+
+/// Parse `AddressFamily` (`inet`, `inet6`, `any`).
+pub fn AddressFamily.parse(b: [u8]) -> Option<AddressFamily> {
+    if eq_ignore_ascii_case(b, "inet") {
+        .Some(.Inet)
+    } else if eq_ignore_ascii_case(b, "inet6") {
+        .Some(.Inet6)
+    } else if eq_ignore_ascii_case(b, "any") {
+        .Some(.Any)
+    } else {
+        .None
+    }
+}
+
+/// Canonical OpenSSH string representation of `AddressFamily`.
+pub fn AddressFamily.as_str(v: AddressFamily) -> str {
+    match v {
+        .Inet => "inet",
+        .Inet6 => "inet6",
+        .Any => "any",
+    }
+}
+
+/// Value of `ControlMaster`.
+@derive(Copy, Eq, Show)
+pub enum ControlMaster {
+    Yes
+    No
+    Auto
+    Ask
+    Autoask
+}
+
+/// Parse `ControlMaster` (`yes`/`true`, `no`/`false`, `auto`, `ask`, `autoask`).
+pub fn ControlMaster.parse(b: [u8]) -> Option<ControlMaster> {
+    if eq_ignore_ascii_case(b, "yes") || eq_ignore_ascii_case(b, "true") {
+        .Some(.Yes)
+    } else if eq_ignore_ascii_case(b, "no") || eq_ignore_ascii_case(b, "false") {
+        .Some(.No)
+    } else if eq_ignore_ascii_case(b, "auto") {
+        .Some(.Auto)
+    } else if eq_ignore_ascii_case(b, "ask") {
+        .Some(.Ask)
+    } else if eq_ignore_ascii_case(b, "autoask") {
+        .Some(.Autoask)
+    } else {
+        .None
+    }
+}
+
+/// Canonical OpenSSH string representation of `ControlMaster`.
+pub fn ControlMaster.as_str(v: ControlMaster) -> str {
+    match v {
+        .Yes => "yes",
+        .No => "no",
+        .Auto => "auto",
+        .Ask => "ask",
+        .Autoask => "autoask",
+    }
+}
+
+/// Value of `PubkeyAuthentication`.
+@derive(Copy, Eq, Show)
+pub enum PubkeyAuthentication {
+    Yes
+    No
+    Unbound
+    HostBound
+}
+
+/// Parse `PubkeyAuthentication` (`yes`/`true`, `no`/`false`, `unbound`, `host-bound`).
+pub fn PubkeyAuthentication.parse(b: [u8]) -> Option<PubkeyAuthentication> {
+    if eq_ignore_ascii_case(b, "yes") || eq_ignore_ascii_case(b, "true") {
+        .Some(.Yes)
+    } else if eq_ignore_ascii_case(b, "no") || eq_ignore_ascii_case(b, "false") {
+        .Some(.No)
+    } else if eq_ignore_ascii_case(b, "unbound") {
+        .Some(.Unbound)
+    } else if eq_ignore_ascii_case(b, "host-bound") {
+        .Some(.HostBound)
+    } else {
+        .None
+    }
+}
+
+/// Canonical OpenSSH string representation of `PubkeyAuthentication`.
+pub fn PubkeyAuthentication.as_str(v: PubkeyAuthentication) -> str {
+    match v {
+        .Yes => "yes",
+        .No => "no",
+        .Unbound => "unbound",
+        .HostBound => "host-bound",
+    }
+}
+
+/// Value of `RequestTTY`.
+@derive(Copy, Eq, Show)
+pub enum RequestTty {
+    Yes
+    No
+    Force
+    Auto
+}
+
+/// Parse `RequestTTY` (`yes`/`true`, `no`/`false`, `force`, `auto`).
+pub fn RequestTty.parse(b: [u8]) -> Option<RequestTty> {
+    if eq_ignore_ascii_case(b, "yes") || eq_ignore_ascii_case(b, "true") {
+        .Some(.Yes)
+    } else if eq_ignore_ascii_case(b, "no") || eq_ignore_ascii_case(b, "false") {
+        .Some(.No)
+    } else if eq_ignore_ascii_case(b, "force") {
+        .Some(.Force)
+    } else if eq_ignore_ascii_case(b, "auto") {
+        .Some(.Auto)
+    } else {
+        .None
+    }
+}
+
+/// Canonical OpenSSH string representation of `RequestTTY`.
+pub fn RequestTty.as_str(v: RequestTty) -> str {
+    match v {
+        .Yes => "yes",
+        .No => "no",
+        .Force => "force",
+        .Auto => "auto",
+    }
+}
+
+/// Value of `TCPKeepAlive` (alias `KeepAlive`).
+@derive(Copy, Eq, Show)
+pub enum TcpKeepAlive {
+    Yes
+    No
+    All
+}
+
+/// Parse `TCPKeepAlive` (`yes`/`true`/`transport`, `no`/`false`, `all`).
+pub fn TcpKeepAlive.parse(b: [u8]) -> Option<TcpKeepAlive> {
+    if eq_ignore_ascii_case(b, "yes") || eq_ignore_ascii_case(b, "true") || eq_ignore_ascii_case(b, "transport") {
+        .Some(.Yes)
+    } else if eq_ignore_ascii_case(b, "no") || eq_ignore_ascii_case(b, "false") {
+        .Some(.No)
+    } else if eq_ignore_ascii_case(b, "all") {
+        .Some(.All)
+    } else {
+        .None
+    }
+}
+
+/// Canonical OpenSSH string representation of `TCPKeepAlive`.
+pub fn TcpKeepAlive.as_str(v: TcpKeepAlive) -> str {
+    match v {
+        .Yes => "yes",
+        .No => "no",
+        .All => "all",
+    }
+}
+
+/// Value of `Tunnel`.
+@derive(Copy, Eq, Show)
+pub enum Tunnel {
+    Ethernet
+    PointToPoint
+    Yes
+    No
+}
+
+/// Parse `Tunnel` (`ethernet`, `point-to-point`, `yes`/`true`, `no`/`false`).
+pub fn Tunnel.parse(b: [u8]) -> Option<Tunnel> {
+    if eq_ignore_ascii_case(b, "ethernet") {
+        .Some(.Ethernet)
+    } else if eq_ignore_ascii_case(b, "point-to-point") {
+        .Some(.PointToPoint)
+    } else if eq_ignore_ascii_case(b, "yes") || eq_ignore_ascii_case(b, "true") {
+        .Some(.Yes)
+    } else if eq_ignore_ascii_case(b, "no") || eq_ignore_ascii_case(b, "false") {
+        .Some(.No)
+    } else {
+        .None
+    }
+}
+
+/// Canonical OpenSSH string representation of `Tunnel`.
+pub fn Tunnel.as_str(v: Tunnel) -> str {
+    match v {
+        .Ethernet => "ethernet",
+        .PointToPoint => "point-to-point",
+        .Yes => "yes",
+        .No => "no",
+    }
+}
+
+/// Value of `CanonicalizeHostname`.
+@derive(Copy, Eq, Show)
+pub enum CanonicalizeHostname {
+    Yes
+    No
+    Always
+}
+
+/// Parse `CanonicalizeHostname` (`yes`/`true`, `no`/`false`, `always`).
+pub fn CanonicalizeHostname.parse(b: [u8]) -> Option<CanonicalizeHostname> {
+    if eq_ignore_ascii_case(b, "yes") || eq_ignore_ascii_case(b, "true") {
+        .Some(.Yes)
+    } else if eq_ignore_ascii_case(b, "no") || eq_ignore_ascii_case(b, "false") {
+        .Some(.No)
+    } else if eq_ignore_ascii_case(b, "always") {
+        .Some(.Always)
+    } else {
+        .None
+    }
+}
+
+/// Canonical OpenSSH string representation of `CanonicalizeHostname`.
+pub fn CanonicalizeHostname.as_str(v: CanonicalizeHostname) -> str {
+    match v {
+        .Yes => "yes",
+        .No => "no",
+        .Always => "always",
+    }
+}
+
+/// Value of `SessionType`.
+@derive(Copy, Eq, Show)
+pub enum SessionType {
+    None
+    Subsystem
+    Default
+}
+
+/// Parse `SessionType` (`none`, `subsystem`, `default`).
+pub fn SessionType.parse(b: [u8]) -> Option<SessionType> {
+    if eq_ignore_ascii_case(b, "none") {
+        .Some(.None)
+    } else if eq_ignore_ascii_case(b, "subsystem") {
+        .Some(.Subsystem)
+    } else if eq_ignore_ascii_case(b, "default") {
+        .Some(.Default)
+    } else {
+        .None
+    }
+}
+
+/// Canonical OpenSSH string representation of `SessionType`.
+pub fn SessionType.as_str(v: SessionType) -> str {
+    match v {
+        .None => "none",
+        .Subsystem => "subsystem",
+        .Default => "default",
+    }
+}
+
+/// Value of `UpdateHostKeys` and `VerifyHostKeyDNS`.
+@derive(Copy, Eq, Show)
+pub enum YesNoAsk {
+    Yes
+    No
+    Ask
+}
+
+/// Parse `YesNoAsk` (`yes`/`true`, `no`/`false`, `ask`).
+pub fn YesNoAsk.parse(b: [u8]) -> Option<YesNoAsk> {
+    if eq_ignore_ascii_case(b, "yes") || eq_ignore_ascii_case(b, "true") {
+        .Some(.Yes)
+    } else if eq_ignore_ascii_case(b, "no") || eq_ignore_ascii_case(b, "false") {
+        .Some(.No)
+    } else if eq_ignore_ascii_case(b, "ask") {
+        .Some(.Ask)
+    } else {
+        .None
+    }
+}
+
+/// Canonical OpenSSH string representation of `YesNoAsk`.
+pub fn YesNoAsk.as_str(v: YesNoAsk) -> str {
+    match v {
+        .Yes => "yes",
+        .No => "no",
+        .Ask => "ask",
+    }
+}
+
+/// Value of `WarnWeakCrypto`.
+@derive(Copy, Eq, Show)
+pub enum WarnWeakCrypto {
+    Yes
+    No
+}
+
+/// Parse `WarnWeakCrypto` (`yes`/`true`, `no`/`false`/`no-pq-kex`).
+pub fn WarnWeakCrypto.parse(b: [u8]) -> Option<WarnWeakCrypto> {
+    if eq_ignore_ascii_case(b, "yes") || eq_ignore_ascii_case(b, "true") {
+        .Some(.Yes)
+    } else if eq_ignore_ascii_case(b, "no") || eq_ignore_ascii_case(b, "false") || eq_ignore_ascii_case(b, "no-pq-kex") {
+        .Some(.No)
+    } else {
+        .None
+    }
+}
+
+/// Canonical OpenSSH string representation of `WarnWeakCrypto`.
+pub fn WarnWeakCrypto.as_str(v: WarnWeakCrypto) -> str {
+    match v {
+        .Yes => "yes",
+        .No => "no",
+    }
+}
+
+/// Value of `FingerprintHash`.
+@derive(Copy, Eq, Show)
+pub enum FingerprintHash {
+    Md5
+    Sha1
+    Sha256
+    Sha384
+    Sha512
+}
+
+/// Parse `FingerprintHash` (`md5`, `sha1`, `sha256`, `sha384`, `sha512`).
+pub fn FingerprintHash.parse(b: [u8]) -> Option<FingerprintHash> {
+    if eq_ignore_ascii_case(b, "md5") {
+        .Some(.Md5)
+    } else if eq_ignore_ascii_case(b, "sha1") {
+        .Some(.Sha1)
+    } else if eq_ignore_ascii_case(b, "sha256") {
+        .Some(.Sha256)
+    } else if eq_ignore_ascii_case(b, "sha384") {
+        .Some(.Sha384)
+    } else if eq_ignore_ascii_case(b, "sha512") {
+        .Some(.Sha512)
+    } else {
+        .None
+    }
+}
+
+/// Canonical OpenSSH string representation of `FingerprintHash`.
+pub fn FingerprintHash.as_str(v: FingerprintHash) -> str {
+    match v {
+        .Md5 => "md5",
+        .Sha1 => "sha1",
+        .Sha256 => "sha256",
+        .Sha384 => "sha384",
+        .Sha512 => "sha512",
+    }
+}
+
+/// Value of `LogLevel`.
+@derive(Copy, Eq, Show)
+pub enum LogLevel {
+    Quiet
+    Fatal
+    Error
+    Info
+    Verbose
+    Debug1
+    Debug2
+    Debug3
+}
+
+/// Parse `LogLevel` (`QUIET`, `FATAL`, `ERROR`, `INFO`, `VERBOSE`, `DEBUG`/`DEBUG1`, `DEBUG2`, `DEBUG3`).
+pub fn LogLevel.parse(b: [u8]) -> Option<LogLevel> {
+    if eq_ignore_ascii_case(b, "quiet") {
+        .Some(.Quiet)
+    } else if eq_ignore_ascii_case(b, "fatal") {
+        .Some(.Fatal)
+    } else if eq_ignore_ascii_case(b, "error") {
+        .Some(.Error)
+    } else if eq_ignore_ascii_case(b, "info") {
+        .Some(.Info)
+    } else if eq_ignore_ascii_case(b, "verbose") {
+        .Some(.Verbose)
+    } else if eq_ignore_ascii_case(b, "debug") || eq_ignore_ascii_case(b, "debug1") {
+        .Some(.Debug1)
+    } else if eq_ignore_ascii_case(b, "debug2") {
+        .Some(.Debug2)
+    } else if eq_ignore_ascii_case(b, "debug3") {
+        .Some(.Debug3)
+    } else {
+        .None
+    }
+}
+
+/// Canonical OpenSSH string representation of `LogLevel`.
+pub fn LogLevel.as_str(v: LogLevel) -> str {
+    match v {
+        .Quiet => "QUIET",
+        .Fatal => "FATAL",
+        .Error => "ERROR",
+        .Info => "INFO",
+        .Verbose => "VERBOSE",
+        .Debug1 => "DEBUG1",
+        .Debug2 => "DEBUG2",
+        .Debug3 => "DEBUG3",
+    }
+}
+
+/// Value of `SyslogFacility`.
+@derive(Copy, Eq, Show)
+pub enum LogFacility {
+    Daemon
+    User
+    Auth
+    AuthPriv
+    Local0
+    Local1
+    Local2
+    Local3
+    Local4
+    Local5
+    Local6
+    Local7
+}
+
+/// Parse `SyslogFacility`.
+pub fn LogFacility.parse(b: [u8]) -> Option<LogFacility> {
+    if eq_ignore_ascii_case(b, "daemon") { .Some(.Daemon) }
+    else if eq_ignore_ascii_case(b, "user") { .Some(.User) }
+    else if eq_ignore_ascii_case(b, "auth") { .Some(.Auth) }
+    else if eq_ignore_ascii_case(b, "authpriv") { .Some(.AuthPriv) }
+    else if eq_ignore_ascii_case(b, "local0") { .Some(.Local0) }
+    else if eq_ignore_ascii_case(b, "local1") { .Some(.Local1) }
+    else if eq_ignore_ascii_case(b, "local2") { .Some(.Local2) }
+    else if eq_ignore_ascii_case(b, "local3") { .Some(.Local3) }
+    else if eq_ignore_ascii_case(b, "local4") { .Some(.Local4) }
+    else if eq_ignore_ascii_case(b, "local5") { .Some(.Local5) }
+    else if eq_ignore_ascii_case(b, "local6") { .Some(.Local6) }
+    else if eq_ignore_ascii_case(b, "local7") { .Some(.Local7) }
+    else { .None }
+}
+
+/// Canonical OpenSSH string representation of `SyslogFacility`.
+pub fn LogFacility.as_str(v: LogFacility) -> str {
+    match v {
+        .Daemon => "DAEMON",
+        .User => "USER",
+        .Auth => "AUTH",
+        .AuthPriv => "AUTHPRIV",
+        .Local0 => "LOCAL0",
+        .Local1 => "LOCAL1",
+        .Local2 => "LOCAL2",
+        .Local3 => "LOCAL3",
+        .Local4 => "LOCAL4",
+        .Local5 => "LOCAL5",
+        .Local6 => "LOCAL6",
+        .Local7 => "LOCAL7",
+    }
+}
+
+/// Value of `AddKeysToAgent`.
+@derive(Copy, Eq, Show)
+pub enum AddKeysToAgent {
+    No
+    Yes { pub lifetime_secs: Option<u64> }
+    Ask
+    Confirm { pub lifetime_secs: Option<u64> }
+}
+
+/// Value of `ControlPersist`.
+@derive(Copy, Eq, Show)
+pub enum ControlPersist {
+    No
+    Yes
+    Timeout { pub secs: u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Owned / Structured Option Types
+// ---------------------------------------------------------------------------
+
+/// Value of `ForwardAgent` (`no`, `yes`, or an agent socket path / `$ENV_VAR`).
+@derive(Eq, Show)
+pub enum ForwardAgent {
+    No
+    Yes
+    Socket { pub path: str }
+}
+
+/// Listening endpoint of `LocalForward`, `RemoteForward`, or `DynamicForward`.
+@derive(Eq, Show)
+pub enum ForwardListen {
+    Port { pub port: u16 }
+    Host { pub host: str, pub port: u16 }
+    UnixSocket { pub path: str }
+}
+
+/// Destination endpoint of `LocalForward` or `RemoteForward`.
+@derive(Eq, Show)
+pub enum ForwardDestination {
+    Host { pub host: str, pub port: u16 }
+    UnixSocket { pub path: str }
+}
+
+/// A parsed `LocalForward` directive.
+@derive(Eq, Show)
+pub struct LocalForward {
+    pub listen: ForwardListen
+    pub destination: ForwardDestination
+}
+
+/// A parsed `RemoteForward` directive (`destination = .None` represents SOCKS proxy mode).
+@derive(Eq, Show)
+pub struct RemoteForward {
+    pub listen: ForwardListen
+    pub destination: Option<ForwardDestination>
+}
+
+/// Value of `IPQoS`.
+@derive(Eq, Show)
+pub struct IpQos {
+    pub interactive: str
+    pub bulk: Option<str>
+}
+
+/// A single `NAME=VALUE` pair from `SetEnv`.
+@derive(Eq, Show)
+pub struct EnvPair {
+    pub name: str
+    pub value: str
+}
+
+/// An unknown, ignored, deprecated, or unsupported directive preserved verbatim.
+@derive(Eq, Show)
+pub struct UnknownFieldEntry {
+    pub name: str
+    pub args: Vec<str>
+}
+
+/// Clone a slice of `str` into a new `Vec<str>`.
+pub fn clone_str_vec(items: [str]) -> Vec<str> {
+    let n: u64 = items.len()
+    let out: Vec<str> = Vec.with_capacity<str>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(items[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+/// Check if a slice of `str` contains `target`.
+pub fn str_slice_contains(items: [str], target: [u8]) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = items.len()
+    while i < n {
+        if bytes_eq(items[i], target) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Algorithm Lists & OpenSSH V_10_6_P2 Defaults (`+`, `-`, `^`, set)
+// ---------------------------------------------------------------------------
+
+/// Modifier operator for OpenSSH algorithm lists (`Ciphers`, `MACs`, `KexAlgorithms`, etc.).
+@derive(Copy, Eq, Show)
+pub enum AlgorithmsOp {
+    /// Replace default list (`alg1,alg2`).
+    Set
+    /// Append algorithms to default list excluding duplicates (`+alg1,alg2`).
+    Append
+    /// Prepend algorithms at the head of the list (`^alg1,alg2`).
+    Head
+    /// Remove listed algorithms from default list (`-alg1,alg2`).
+    Exclude
+}
+
+/// Parsed algorithm list directive preserving its `+`/`-`/`^`/set operator.
+@derive(Eq, Show)
+pub struct AlgorithmsRule {
+    pub op: AlgorithmsOp
+    pub algos: Vec<str>
+}
+
+/// Parse an OpenSSH algorithm specification (`+a,b`, `-a,b`, `^a,b`, or `a,b`).
+pub fn AlgorithmsRule.parse(raw: [u8], line: u64) -> AlgorithmsRule fails { SshConfigError } {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        fail SshConfigError.ExpectedAlgorithms { line: line }
+    }
+    let first: u8 = raw[0u64]
+    let op: AlgorithmsOp = .Set
+    let start: u64 = 0u64
+    if first == 0x2Bu8 { // '+'
+        op = .Append
+        start = 1u64
+    } else if first == 0x5Eu8 { // '^'
+        op = .Head
+        start = 1u64
+    } else if first == 0x2Du8 { // '-'
+        op = .Exclude
+        start = 1u64
+    }
+
+    let algos: Vec<str> = []
+    let pos: u64 = start
+    loop {
+        let seg_start: u64 = pos
+        while pos < n && raw[pos] != 0x2Cu8 {
+            pos += 1u64
+        }
+        let seg: Range = trim_range(raw, seg_start, pos)
+        algos.push(bytes_to_str(seg.slice(raw)))
+        if pos >= n {
+            break
+        }
+        // Skip ','
+        pos += 1u64
+    }
+
+    AlgorithmsRule { op: op, algos: move algos }
+}
+
+/// Format an [[AlgorithmsRule]] in OpenSSH syntax (`+a,b`, `-a,b`, `^a,b`, or `a,b`).
+pub fn AlgorithmsRule.to_str(r: AlgorithmsRule) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    match r.op {
+        .Append => out.push_byte(0x2Bu8),
+        .Head => out.push_byte(0x5Eu8),
+        .Exclude => out.push_byte(0x2Du8),
+        .Set => {},
+    }
+    let i: u64 = 0u64
+    let n: u64 = r.algos.len()
+    while i < n {
+        if i > 0u64 {
+            out.push_byte(0x2Cu8)
+        }
+        if r.algos.get_view(i) is .Some(a) {
+            out.push_bytes(a)
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Resolved OpenSSH algorithm list with lazy default tracking (0 heap allocations
+/// when a `Host` block does not override the directive!).
+@derive(Eq, Show)
+pub struct Algorithms {
+    pub algos: Vec<str>
+    pub overridden: bool
+    pub rule: Option<AlgorithmsRule>
+}
+
+/// Construct an untouched (default, 0-allocation) [[Algorithms]] slot.
+@inline
+pub fn Algorithms.unset() -> Algorithms {
+    Algorithms {
+        algos: [],
+        overridden: false,
+        rule: .None,
+    }
+}
+
+/// Construct an [[Algorithms]] initialized with an explicit default list (`overridden = false`).
+pub fn Algorithms.new(defaults: [str]) -> Algorithms {
+    Algorithms {
+        algos: clone_str_vec(defaults),
+        overridden: false,
+        rule: .None,
+    }
+}
+
+/// Return `true` if this algorithm list has not been overridden by a directive.
+@inline
+pub fn Algorithms.is_default(a: Algorithms) -> bool {
+    !a.overridden
+}
+
+/// Borrow the resolved algorithm list slice.
+@inline
+pub fn Algorithms.algorithms(a: Algorithms) -> [str] from { a } {
+    a.algos.view_of()
+}
+
+/// Apply `rule` against `base_defaults` (first-match-wins: no-op if already overridden).
+///
+/// Exact parity with `ssh2-config 0.10.0` `Algorithms::apply`:
+/// - `Append` (`+`): appends algorithms from `rule` not already in `base_defaults`.
+/// - `Head` (`^`): places `rule.algos` first, followed by all entries of `base_defaults`.
+/// - `Exclude` (`-`): retains entries of `base_defaults` not present in `rule.algos`.
+/// - `Set`: replaces with `rule.algos`.
+pub fn Algorithms.apply_with_defaults(
+    mut a: Algorithms,
+    move rule: AlgorithmsRule,
+    base_defaults: [str],
+) {
+    if a.overridden {
+        return
+    }
+    let next: Vec<str> = []
+    match rule.op {
+        .Append => {
+            let i: u64 = 0u64
+            let dn: u64 = base_defaults.len()
+            while i < dn {
+                next.push(base_defaults[i].clone())
+                i += 1u64
+            }
+            let j: u64 = 0u64
+            let rn: u64 = rule.algos.len()
+            while j < rn {
+                if rule.algos.get_view(j) is .Some(cand) {
+                    if !str_slice_contains(next.view_of(), cand) {
+                        next.push(cand.to_owned())
+                    }
+                }
+                j += 1u64
+            }
+        },
+        .Head => {
+            let j: u64 = 0u64
+            let rn: u64 = rule.algos.len()
+            while j < rn {
+                if rule.algos.get_view(j) is .Some(cand) {
+                    next.push(cand.to_owned())
+                }
+                j += 1u64
+            }
+            let i: u64 = 0u64
+            let dn: u64 = base_defaults.len()
+            while i < dn {
+                next.push(base_defaults[i].clone())
+                i += 1u64
+            }
+        },
+        .Exclude => {
+            let i: u64 = 0u64
+            let dn: u64 = base_defaults.len()
+            while i < dn {
+                let d_item: view str = base_defaults[i]
+                if !str_slice_contains(rule.algos.view_of(), d_item) {
+                    next.push(d_item.to_owned())
+                }
+                i += 1u64
+            }
+        },
+        .Set => {
+            next = clone_str_vec(rule.algos.view_of())
+        },
+    }
+    a.algos = move next
+    a.rule = .Some(move rule)
+    a.overridden = true
+}
+
+/// Apply `rule` directly to an already-initialized [[Algorithms]] (first-match-wins).
+pub fn Algorithms.apply(mut a: Algorithms, move rule: AlgorithmsRule) {
+    if a.overridden {
+        return
+    }
+    let current: Vec<str> = clone_str_vec(a.algos.view_of())
+    a.apply_with_defaults(move rule, current.view_of())
+}
+
+/// Format an [[Algorithms]] for config serialization (preserves original `+`/`-`/`^` rule).
+pub fn Algorithms.to_str(a: Algorithms) -> str {
+    if a.rule is .Some(rl) {
+        return rl.to_str()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let n: u64 = a.algos.len()
+    while i < n {
+        if i > 0u64 {
+            out.push_byte(0x2Cu8)
+        }
+        if a.algos.get_view(i) is .Some(item) {
+            out.push_bytes(item)
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Default SSH algorithms set (matches `ssh2-config 0.10.0` OpenSSH `V_10_6_P2`).
+@derive(Eq, Show)
+pub struct DefaultAlgorithms {
+    pub ca_signature_algorithms: Vec<str>
+    pub ciphers: Vec<str>
+    pub host_key_algorithms: Vec<str>
+    pub kex_algorithms: Vec<str>
+    pub mac: Vec<str>
+    pub pubkey_accepted_algorithms: Vec<str>
+}
+
+/// Construct an empty [[DefaultAlgorithms]] with zero default entries.
+pub fn DefaultAlgorithms.empty() -> DefaultAlgorithms {
+    DefaultAlgorithms {
+        ca_signature_algorithms: [],
+        ciphers: [],
+        host_key_algorithms: [],
+        kex_algorithms: [],
+        mac: [],
+        pubkey_accepted_algorithms: [],
+    }
+}
+
+/// Construct OpenSSH `V_10_6_P2` default algorithms (exact 1:1 parity with `ssh2-config 0.10.0`).
+pub fn DefaultAlgorithms.openssh() -> DefaultAlgorithms {
+    let ca: Vec<str> = [
+        "ssh-ed25519",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "sk-ssh-ed25519@openssh.com",
+        "sk-ecdsa-sha2-nistp256@openssh.com",
+        "rsa-sha2-512",
+        "rsa-sha2-256",
+        "ssh-mldsa44-ed25519",
+    ]
+    let ciphers: Vec<str> = [
+        "chacha20-poly1305@openssh.com",
+        "aes128-gcm@openssh.com",
+        "aes256-gcm@openssh.com",
+        "aes128-ctr",
+        "aes192-ctr",
+        "aes256-ctr",
+    ]
+    let hka: Vec<str> = [
+        "ssh-ed25519-cert-v01@openssh.com",
+        "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+        "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+        "ecdsa-sha2-nistp521-cert-v01@openssh.com",
+        "sk-ssh-ed25519-cert-v01@openssh.com",
+        "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
+        "rsa-sha2-512-cert-v01@openssh.com",
+        "rsa-sha2-256-cert-v01@openssh.com",
+        "ssh-mldsa44-ed25519-cert",
+        "ssh-ed25519",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "sk-ssh-ed25519@openssh.com",
+        "sk-ecdsa-sha2-nistp256@openssh.com",
+        "rsa-sha2-512",
+        "rsa-sha2-256",
+        "ssh-mldsa44-ed25519",
+    ]
+    let kex: Vec<str> = [
+        "mlkem768x25519-sha256",
+        "sntrup761x25519-sha512",
+        "sntrup761x25519-sha512@openssh.com",
+        "curve25519-sha256",
+        "curve25519-sha256@libssh.org",
+        "ecdh-sha2-nistp256",
+        "ecdh-sha2-nistp384",
+        "ecdh-sha2-nistp521",
+        "diffie-hellman-group-exchange-sha256",
+        "diffie-hellman-group16-sha512",
+        "diffie-hellman-group18-sha512",
+        "diffie-hellman-group14-sha256",
+    ]
+    let macs: Vec<str> = [
+        "umac-64-etm@openssh.com",
+        "umac-128-etm@openssh.com",
+        "hmac-sha2-256-etm@openssh.com",
+        "hmac-sha2-512-etm@openssh.com",
+        "hmac-sha1-etm@openssh.com",
+        "umac-64@openssh.com",
+        "umac-128@openssh.com",
+        "hmac-sha2-256",
+        "hmac-sha2-512",
+        "hmac-sha1",
+    ]
+    let pka: Vec<str> = clone_str_vec(hka.view_of())
+    DefaultAlgorithms {
+        ca_signature_algorithms: move ca,
+        ciphers: move ciphers,
+        host_key_algorithms: move hka,
+        kex_algorithms: move kex,
+        mac: move macs,
+        pubkey_accepted_algorithms: move pka,
+    }
+}
+
+/// Alias for `DefaultAlgorithms.openssh()`.
+@inline
+pub fn DefaultAlgorithms.default() -> DefaultAlgorithms {
+    DefaultAlgorithms.openssh()
+}
+
+// ---------------------------------------------------------------------------
+// Host / Match Patterns & Clauses
+// ---------------------------------------------------------------------------
+
+/// A single pattern entry in a `Host` directive (e.g. `*.prod.internal` or `!bastion.prod.internal`).
+@derive(Eq, Show)
+pub struct HostPattern {
+    pub pattern: str
+    pub negated: bool
+}
+
+/// Construct a new [[HostPattern]].
+pub fn HostPattern.new(pattern: str, negated: bool) -> HostPattern {
+    HostPattern { pattern: pattern.clone(), negated: negated }
+}
+
+/// Return `true` when `host` matches this pattern (ignoring `negated` polarity).
+@inline
+pub fn HostPattern.matches_raw(p: HostPattern, host: [u8]) -> bool {
+    pattern_matches(p.pattern, host)
+}
+
+/// Criterion inside a `Match` block.
+@derive(Eq, Show)
+pub enum MatchCriterion {
+    All
+    Canonical
+    Final
+    Host { pub list: str }
+    OriginalHost { pub list: str }
+    User { pub list: str }
+    LocalUser { pub list: str }
+    Exec { pub command: str }
+    LocalNetwork { pub list: str }
+    Tagged { pub list: str }
+    Command { pub list: str }
+    Version { pub list: str }
+    SessionType { pub list: str }
+}
+
+/// A single `Match` criterion with optional `!` negation.
+@derive(Eq, Show)
+pub struct MatchClause {
+    pub criterion: MatchCriterion
+    pub negated: bool
+}
+
+/// Construct a new [[MatchClause]].
+pub fn MatchClause.new(move criterion: MatchCriterion, negated: bool) -> MatchClause {
+    MatchClause { criterion: move criterion, negated: negated }
+}
+
+// ---------------------------------------------------------------------------
+// Complete HostParams & SshConfig AST
+// ---------------------------------------------------------------------------
+
+/// Resolved or per-block OpenSSH `ssh_config(5)` parameters.
+@derive(Eq, Show)
+pub struct HostParams {
+    // Connection & Authentication
+    pub host_name: Option<str>
+    pub user: Option<str>
+    pub port: Option<u16>
+    pub identity_file: Vec<str>
+    pub identities_only: Option<bool>
+    pub preferred_authentications: Option<str>
+    pub pubkey_authentication: Option<PubkeyAuthentication>
+    pub password_authentication: Option<bool>
+    pub kbd_interactive_authentication: Option<bool>
+    pub kbd_interactive_devices: Option<str>
+    pub certificate_file: Vec<str>
+    pub add_keys_to_agent: Option<AddKeysToAgent>
+    pub identity_agent: Option<str>
+    pub batch_mode: Option<bool>
+    pub gssapi_authentication: Option<bool>
+    pub gssapi_delegate_credentials: Option<bool>
+    pub hostbased_authentication: Option<bool>
+    pub number_of_password_prompts: Option<u64>
+    pub pkcs11_provider: Option<str>
+    pub security_key_provider: Option<str>
+    pub required_rsa_size: Option<u64>
+
+    // Proxy & Forwarding
+    pub proxy_jump: Option<Vec<str>>
+    pub proxy_command: Option<str>
+    pub proxy_use_fdpass: Option<bool>
+    pub forward_agent: Option<ForwardAgent>
+    pub forward_x11: Option<bool>
+    pub forward_x11_timeout_secs: Option<u64>
+    pub forward_x11_trusted: Option<bool>
+    pub local_forward: Vec<LocalForward>
+    pub remote_forward: Vec<RemoteForward>
+    pub dynamic_forward: Vec<ForwardListen>
+    pub clear_all_forwardings: Option<bool>
+    pub exit_on_forward_failure: Option<bool>
+    pub gateway_ports: Option<bool>
+    pub control_master: Option<ControlMaster>
+    pub control_path: Option<str>
+    pub control_persist: Option<ControlPersist>
+
+    // Security & Algorithms
+    pub ciphers: Algorithms
+    pub mac: Algorithms
+    pub kex_algorithms: Algorithms
+    pub host_key_algorithms: Algorithms
+    pub pubkey_accepted_algorithms: Algorithms
+    pub ca_signature_algorithms: Algorithms
+    pub hostbased_accepted_algorithms: Algorithms
+    pub strict_host_key_checking: Option<StrictHostKeyChecking>
+    pub user_known_hosts_file: Option<Vec<str>>
+    pub global_known_hosts_file: Option<Vec<str>>
+    pub compression: Option<bool>
+    pub hash_known_hosts: Option<bool>
+    pub check_host_ip: Option<bool>
+    pub no_host_authentication_for_localhost: Option<bool>
+    pub fingerprint_hash: Option<FingerprintHash>
+    pub update_host_keys: Option<YesNoAsk>
+    pub verify_host_key_dns: Option<YesNoAsk>
+    pub visual_host_key: Option<bool>
+    pub warn_weak_crypto: Option<WarnWeakCrypto>
+    pub host_key_alias: Option<str>
+    pub known_hosts_command: Option<str>
+    pub revoked_host_keys: Option<Vec<str>>
+
+    // Network & Session
+    pub bind_address: Option<str>
+    pub bind_interface: Option<str>
+    pub address_family: Option<AddressFamily>
+    pub connect_timeout_secs: Option<u64>
+    pub connection_attempts: Option<u64>
+    pub server_alive_interval_secs: Option<u64>
+    pub server_alive_count_max: Option<u64>
+    pub tcp_keep_alive: Option<TcpKeepAlive>
+    pub ip_qos: Option<IpQos>
+    pub set_env: Vec<EnvPair>
+    pub send_env: Vec<str>
+    pub request_tty: Option<RequestTty>
+    pub remote_command: Option<str>
+    pub local_command: Option<str>
+    pub permit_local_command: Option<bool>
+    pub include_paths: Vec<str>
+    pub ignore_unknown: Option<Vec<str>>
+    pub log_level: Option<LogLevel>
+    pub syslog_facility: Option<LogFacility>
+    pub log_verbose: Option<Vec<str>>
+    pub session_type: Option<SessionType>
+    pub canonicalize_hostname: Option<CanonicalizeHostname>
+    pub canonical_domains: Option<Vec<str>>
+    pub canonicalize_fallback_local: Option<bool>
+    pub canonicalize_max_dots: Option<u64>
+    pub tunnel: Option<Tunnel>
+    pub tag: Option<str>
+    pub stdin_null: Option<bool>
+    pub fork_after_authentication: Option<bool>
+    pub refuse_connection: Option<str>
+    pub version_addendum: Option<str>
+    pub x_auth_location: Option<str>
+    pub use_keychain: Option<bool>
+
+    // Preserved unknown & deprecated/unsupported directives
+    pub ignored_fields: Vec<UnknownFieldEntry>
+    pub unsupported_fields: Vec<UnknownFieldEntry>
+}
+
+/// Construct an empty [[HostParams]] with lazy unset algorithm slots (0 heap allocations).
+pub fn HostParams.empty() -> HostParams {
+    HostParams {
+        host_name: .None,
+        user: .None,
+        port: .None,
+        identity_file: [],
+        identities_only: .None,
+        preferred_authentications: .None,
+        pubkey_authentication: .None,
+        password_authentication: .None,
+        kbd_interactive_authentication: .None,
+        kbd_interactive_devices: .None,
+        certificate_file: [],
+        add_keys_to_agent: .None,
+        identity_agent: .None,
+        batch_mode: .None,
+        gssapi_authentication: .None,
+        gssapi_delegate_credentials: .None,
+        hostbased_authentication: .None,
+        number_of_password_prompts: .None,
+        pkcs11_provider: .None,
+        security_key_provider: .None,
+        required_rsa_size: .None,
+
+        proxy_jump: .None,
+        proxy_command: .None,
+        proxy_use_fdpass: .None,
+        forward_agent: .None,
+        forward_x11: .None,
+        forward_x11_timeout_secs: .None,
+        forward_x11_trusted: .None,
+        local_forward: [],
+        remote_forward: [],
+        dynamic_forward: [],
+        clear_all_forwardings: .None,
+        exit_on_forward_failure: .None,
+        gateway_ports: .None,
+        control_master: .None,
+        control_path: .None,
+        control_persist: .None,
+
+        ciphers: Algorithms.unset(),
+        mac: Algorithms.unset(),
+        kex_algorithms: Algorithms.unset(),
+        host_key_algorithms: Algorithms.unset(),
+        pubkey_accepted_algorithms: Algorithms.unset(),
+        ca_signature_algorithms: Algorithms.unset(),
+        hostbased_accepted_algorithms: Algorithms.unset(),
+        strict_host_key_checking: .None,
+        user_known_hosts_file: .None,
+        global_known_hosts_file: .None,
+        compression: .None,
+        hash_known_hosts: .None,
+        check_host_ip: .None,
+        no_host_authentication_for_localhost: .None,
+        fingerprint_hash: .None,
+        update_host_keys: .None,
+        verify_host_key_dns: .None,
+        visual_host_key: .None,
+        warn_weak_crypto: .None,
+        host_key_alias: .None,
+        known_hosts_command: .None,
+        revoked_host_keys: .None,
+
+        bind_address: .None,
+        bind_interface: .None,
+        address_family: .None,
+        connect_timeout_secs: .None,
+        connection_attempts: .None,
+        server_alive_interval_secs: .None,
+        server_alive_count_max: .None,
+        tcp_keep_alive: .None,
+        ip_qos: .None,
+        set_env: [],
+        send_env: [],
+        request_tty: .None,
+        remote_command: .None,
+        local_command: .None,
+        permit_local_command: .None,
+        include_paths: [],
+        ignore_unknown: .None,
+        log_level: .None,
+        syslog_facility: .None,
+        log_verbose: .None,
+        session_type: .None,
+        canonicalize_hostname: .None,
+        canonical_domains: .None,
+        canonicalize_fallback_local: .None,
+        canonicalize_max_dots: .None,
+        tunnel: .None,
+        tag: .None,
+        stdin_null: .None,
+        fork_after_authentication: .None,
+        refuse_connection: .None,
+        version_addendum: .None,
+        x_auth_location: .None,
+        use_keychain: .None,
+
+        ignored_fields: [],
+        unsupported_fields: [],
+    }
+}
+
+/// Construct a [[HostParams]] initialized with `defaults` populated on every algorithm list.
+pub fn HostParams.new(defaults: DefaultAlgorithms) -> HostParams {
+    let p: HostParams = HostParams.empty()
+    p.materialize_defaults(defaults)
+    p
+}
+
+/// Populate any non-overridden algorithm lists in `p` from `defaults`.
+pub fn HostParams.materialize_defaults(mut p: HostParams, defaults: DefaultAlgorithms) {
+    if p.ciphers.is_default() && p.ciphers.algos.is_empty() {
+        p.ciphers = Algorithms.new(defaults.ciphers.view_of())
+    }
+    if p.mac.is_default() && p.mac.algos.is_empty() {
+        p.mac = Algorithms.new(defaults.mac.view_of())
+    }
+    if p.kex_algorithms.is_default() && p.kex_algorithms.algos.is_empty() {
+        p.kex_algorithms = Algorithms.new(defaults.kex_algorithms.view_of())
+    }
+    if p.host_key_algorithms.is_default() && p.host_key_algorithms.algos.is_empty() {
+        p.host_key_algorithms = Algorithms.new(defaults.host_key_algorithms.view_of())
+    }
+    if p.pubkey_accepted_algorithms.is_default() && p.pubkey_accepted_algorithms.algos.is_empty() {
+        p.pubkey_accepted_algorithms = Algorithms.new(defaults.pubkey_accepted_algorithms.view_of())
+    }
+    if p.ca_signature_algorithms.is_default() && p.ca_signature_algorithms.algos.is_empty() {
+        p.ca_signature_algorithms = Algorithms.new(defaults.ca_signature_algorithms.view_of())
+    }
+    if p.hostbased_accepted_algorithms.is_default() && p.hostbased_accepted_algorithms.algos.is_empty() {
+        p.hostbased_accepted_algorithms = Algorithms.new(defaults.pubkey_accepted_algorithms.view_of())
+    }
+}
+
+/// Return `true` when `key` is listed in `p.ignore_unknown`.
+pub fn HostParams.is_ignored_unknown(p: HostParams, key: [u8]) -> bool {
+    if p.ignore_unknown is .Some(list) {
+        let i: u64 = 0u64
+        let n: u64 = list.len()
+        while i < n {
+            if list.get_view(i) is .Some(pat) {
+                if pattern_matches_ignore_case(pat, key) {
+                    return true
+                }
+            }
+            i += 1u64
+        }
+    }
+    false
+}
+
+/// A single `Host` or `Match` block in an [[SshConfig]].
+@derive(Eq, Show)
+pub struct HostClause {
+    /// Patterns for a `Host` block (empty for a `Match` block).
+    pub patterns: Vec<HostPattern>
+    /// Criteria for a `Match` block (`.None` for a `Host` block).
+    pub match_clauses: Option<Vec<MatchClause>>
+    /// `true` for the implicit global section preceding the first `Host`/`Match`.
+    pub is_global: bool
+    /// Directives declared inside this block.
+    pub params: HostParams
+}
+
+/// Construct a new `Host` block.
+pub fn HostClause.new(move patterns: Vec<HostPattern>, move params: HostParams) -> HostClause {
+    HostClause {
+        patterns: move patterns,
+        match_clauses: .None,
+        is_global: false,
+        params: move params,
+    }
+}
+
+/// Construct the implicit global `Host *` block.
+pub fn HostClause.global(move params: HostParams) -> HostClause {
+    let pats: Vec<HostPattern> = [HostPattern.new("*", false)]
+    HostClause {
+        patterns: move pats,
+        match_clauses: .None,
+        is_global: true,
+        params: move params,
+    }
+}
+
+/// Construct a new `Match` block.
+pub fn HostClause.new_match(move clauses: Vec<MatchClause>, move params: HostParams) -> HostClause {
+    HostClause {
+        patterns: [],
+        match_clauses: .Some(move clauses),
+        is_global: false,
+        params: move params,
+    }
+}
+
+/// Return `true` if `host` matches this `Host` block's patterns (`false` for `Match` blocks).
+pub fn HostClause.matches_host(clause: HostClause, host: [u8]) -> bool {
+    if clause.match_clauses.is_some() {
+        return false
+    }
+    if clause.is_global {
+        return true
+    }
+    let n: u64 = clause.patterns.len()
+    let got_positive: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        if clause.patterns.get_view(i) is .Some(p) {
+            if pattern_matches(p.pattern, host) {
+                if p.negated {
+                    return false
+                }
+                got_positive = true
+            }
+        }
+        i += 1u64
+    }
+    got_positive
+}
+
+/// Parsed OpenSSH configuration document (`~/.ssh/config` or `/etc/ssh/ssh_config`).
+@derive(Eq, Show)
+pub struct SshConfig {
+    pub default_algorithms: DefaultAlgorithms
+    pub home_dir: Option<str>
+    pub hosts: Vec<HostClause>
+}
+
+/// Construct an empty [[SshConfig]] with OpenSSH `V_10_6_P2` default algorithms.
+pub fn SshConfig.new() -> SshConfig {
+    SshConfig {
+        default_algorithms: DefaultAlgorithms.openssh(),
+        home_dir: .None,
+        hosts: [],
+    }
+}
+
+/// Construct an empty [[SshConfig]] with custom [[DefaultAlgorithms]].
+pub fn SshConfig.with_default_algorithms(move algos: DefaultAlgorithms) -> SshConfig {
+    SshConfig {
+        default_algorithms: move algos,
+        home_dir: .None,
+        hosts: [],
+    }
+}
+
+/// Set the `home_dir` used to expand leading `~` / `~/` in path options (sans-I/O).
+pub fn SshConfig.set_home_dir(mut cfg: SshConfig, move home: str) {
+    cfg.home_dir = .Some(move home)
+}
+
+/// Return the number of `Host` / `Match` clauses (including implicit global block if present).
+@inline
+pub fn SshConfig.len(cfg: SshConfig) -> u64 {
+    cfg.hosts.len()
+}
+
+// ---------------------------------------------------------------------------
+// Complete OpenSSH Keyword Table (`Field`)
+// ---------------------------------------------------------------------------
+
+/// Recognized OpenSSH `ssh_config(5)` directive keyword (`readconf.c` `V_10_6_P2`).
+@derive(Copy, Eq, Show)
+pub enum Field {
+    Host
+    Match
+    Include
+    IgnoreUnknown
+    // Connection & Auth
+    HostName
+    User
+    Port
+    IdentityFile
+    IdentitiesOnly
+    PreferredAuthentications
+    PubkeyAuthentication
+    PasswordAuthentication
+    KbdInteractiveAuthentication
+    KbdInteractiveDevices
+    CertificateFile
+    AddKeysToAgent
+    IdentityAgent
+    BatchMode
+    GssapiAuthentication
+    GssapiDelegateCredentials
+    HostbasedAuthentication
+    NumberOfPasswordPrompts
+    Pkcs11Provider
+    SecurityKeyProvider
+    RequiredRsaSize
+    UseKeychain
+    // Proxy & Forwarding
+    ProxyJump
+    ProxyCommand
+    ProxyUseFdpass
+    ForwardAgent
+    ForwardX11
+    ForwardX11Timeout
+    ForwardX11Trusted
+    LocalForward
+    RemoteForward
+    DynamicForward
+    ClearAllForwardings
+    ExitOnForwardFailure
+    GatewayPorts
+    ControlMaster
+    ControlPath
+    ControlPersist
+    // Security & Algorithms
+    Ciphers
+    Macs
+    KexAlgorithms
+    HostKeyAlgorithms
+    PubkeyAcceptedAlgorithms
+    CaSignatureAlgorithms
+    HostbasedAcceptedAlgorithms
+    StrictHostKeyChecking
+    UserKnownHostsFile
+    GlobalKnownHostsFile
+    Compression
+    HashKnownHosts
+    CheckHostIp
+    NoHostAuthenticationForLocalhost
+    FingerprintHash
+    UpdateHostKeys
+    VerifyHostKeyDns
+    VisualHostKey
+    WarnWeakCrypto
+    HostKeyAlias
+    KnownHostsCommand
+    RevokedHostKeys
+    // Network & Session
+    BindAddress
+    BindInterface
+    AddressFamily
+    ConnectTimeout
+    ConnectionAttempts
+    ServerAliveInterval
+    ServerAliveCountMax
+    TcpKeepAlive
+    IpQos
+    SetEnv
+    SendEnv
+    RequestTty
+    RemoteCommand
+    LocalCommand
+    PermitLocalCommand
+    LogLevel
+    SyslogFacility
+    LogVerbose
+    SessionType
+    CanonicalizeHostname
+    CanonicalDomains
+    CanonicalizeFallbackLocal
+    CanonicalizeMaxDots
+    Tunnel
+    Tag
+    StdinNull
+    ForkAfterAuthentication
+    RefuseConnection
+    VersionAddendum
+    XAuthLocation
+    // OpenSSH deprecated / ignored / unsupported keywords retained in unsupported_fields
+    UnsupportedKnown
+}
+
+/// Return `true` when `field` takes the entire rest of the line as a command string.
+@inline
+pub fn Field.takes_command(f: Field) -> bool {
+    match f {
+        .ProxyCommand | .RemoteCommand | .LocalCommand | .KnownHostsCommand | .VersionAddendum => true,
+        _ => false,
+    }
+}
+
+/// Zero-allocation case-insensitive lookup of an OpenSSH directive keyword.
+pub fn parse_field_keyword(key: [u8]) -> Option<Field> {
+    let n: u64 = key.len()
+    if n < 3u64 {
+        return .None
+    }
+    let first: u8 = ascii_lower(key[0u64])
+    if first == 0x68u8 { // 'h'
+        if eq_ignore_ascii_case(key, "host") { return .Some(.Host) }
+        if eq_ignore_ascii_case(key, "hostname") { return .Some(.HostName) }
+        if eq_ignore_ascii_case(key, "hostkeyalgorithms") { return .Some(.HostKeyAlgorithms) }
+        if eq_ignore_ascii_case(key, "hostkeyalias") { return .Some(.HostKeyAlias) }
+        if eq_ignore_ascii_case(key, "hashknownhosts") { return .Some(.HashKnownHosts) }
+        if eq_ignore_ascii_case(key, "hostbasedauthentication") { return .Some(.HostbasedAuthentication) }
+        if eq_ignore_ascii_case(key, "hostbasedacceptedalgorithms") || eq_ignore_ascii_case(key, "hostbasedkeytypes") {
+            return .Some(.HostbasedAcceptedAlgorithms)
+        }
+        return .None
+    }
+    if first == 0x75u8 { // 'u'
+        if eq_ignore_ascii_case(key, "user") { return .Some(.User) }
+        if eq_ignore_ascii_case(key, "userknownhostsfile") { return .Some(.UserKnownHostsFile) }
+        if eq_ignore_ascii_case(key, "updatehostkeys") { return .Some(.UpdateHostKeys) }
+        if eq_ignore_ascii_case(key, "usekeychain") { return .Some(.UseKeychain) }
+        if eq_ignore_ascii_case(key, "userknownhostsfile2")
+            || eq_ignore_ascii_case(key, "useprivilegedport")
+            || eq_ignore_ascii_case(key, "useroaming")
+            || eq_ignore_ascii_case(key, "usersh")
+        {
+            return .Some(.UnsupportedKnown)
+        }
+        return .None
+    }
+    if first == 0x70u8 { // 'p'
+        if eq_ignore_ascii_case(key, "port") { return .Some(.Port) }
+        if eq_ignore_ascii_case(key, "proxyjump") { return .Some(.ProxyJump) }
+        if eq_ignore_ascii_case(key, "proxycommand") { return .Some(.ProxyCommand) }
+        if eq_ignore_ascii_case(key, "proxyusefdpass") { return .Some(.ProxyUseFdpass) }
+        if eq_ignore_ascii_case(key, "pubkeyauthentication") { return .Some(.PubkeyAuthentication) }
+        if eq_ignore_ascii_case(key, "pubkeyacceptedalgorithms") || eq_ignore_ascii_case(key, "pubkeyacceptedkeytypes") {
+            return .Some(.PubkeyAcceptedAlgorithms)
+        }
+        if eq_ignore_ascii_case(key, "passwordauthentication") { return .Some(.PasswordAuthentication) }
+        if eq_ignore_ascii_case(key, "preferredauthentications") { return .Some(.PreferredAuthentications) }
+        if eq_ignore_ascii_case(key, "permitlocalcommand") { return .Some(.PermitLocalCommand) }
+        if eq_ignore_ascii_case(key, "pkcs11provider") { return .Some(.Pkcs11Provider) }
+        if eq_ignore_ascii_case(key, "protocol") || eq_ignore_ascii_case(key, "permitremoteopen") {
+            return .Some(.UnsupportedKnown)
+        }
+        return .None
+    }
+    if first == 0x69u8 { // 'i'
+        if eq_ignore_ascii_case(key, "identityfile") || eq_ignore_ascii_case(key, "identityfile2") {
+            return .Some(.IdentityFile)
+        }
+        if eq_ignore_ascii_case(key, "identitiesonly") { return .Some(.IdentitiesOnly) }
+        if eq_ignore_ascii_case(key, "identityagent") { return .Some(.IdentityAgent) }
+        if eq_ignore_ascii_case(key, "include") { return .Some(.Include) }
+        if eq_ignore_ascii_case(key, "ignoreunknown") { return .Some(.IgnoreUnknown) }
+        if eq_ignore_ascii_case(key, "ipqos") { return .Some(.IpQos) }
+        return .None
+    }
+    if first == 0x63u8 { // 'c'
+        if eq_ignore_ascii_case(key, "ciphers") { return .Some(.Ciphers) }
+        if eq_ignore_ascii_case(key, "compression") { return .Some(.Compression) }
+        if eq_ignore_ascii_case(key, "connecttimeout") { return .Some(.ConnectTimeout) }
+        if eq_ignore_ascii_case(key, "connectionattempts") { return .Some(.ConnectionAttempts) }
+        if eq_ignore_ascii_case(key, "controlmaster") { return .Some(.ControlMaster) }
+        if eq_ignore_ascii_case(key, "controlpath") { return .Some(.ControlPath) }
+        if eq_ignore_ascii_case(key, "controlpersist") { return .Some(.ControlPersist) }
+        if eq_ignore_ascii_case(key, "certificatefile") { return .Some(.CertificateFile) }
+        if eq_ignore_ascii_case(key, "casignaturealgorithms") { return .Some(.CaSignatureAlgorithms) }
+        if eq_ignore_ascii_case(key, "checkhostip") { return .Some(.CheckHostIp) }
+        if eq_ignore_ascii_case(key, "clearallforwardings") { return .Some(.ClearAllForwardings) }
+        if eq_ignore_ascii_case(key, "canonicalizehostname") { return .Some(.CanonicalizeHostname) }
+        if eq_ignore_ascii_case(key, "canonicaldomains") { return .Some(.CanonicalDomains) }
+        if eq_ignore_ascii_case(key, "canonicalizefallbacklocal") { return .Some(.CanonicalizeFallbackLocal) }
+        if eq_ignore_ascii_case(key, "canonicalizemaxdots") { return .Some(.CanonicalizeMaxDots) }
+        if eq_ignore_ascii_case(key, "challengeresponseauthentication") { return .Some(.KbdInteractiveAuthentication) }
+        if eq_ignore_ascii_case(key, "cipher")
+            || eq_ignore_ascii_case(key, "compressionlevel")
+            || eq_ignore_ascii_case(key, "channeltimeout")
+            || eq_ignore_ascii_case(key, "canonicalizepermittedcnames")
+        {
+            return .Some(.UnsupportedKnown)
+        }
+        return .None
+    }
+    if first == 0x73u8 { // 's'
+        if eq_ignore_ascii_case(key, "serveraliveinterval") { return .Some(.ServerAliveInterval) }
+        if eq_ignore_ascii_case(key, "serveralivecountmax") { return .Some(.ServerAliveCountMax) }
+        if eq_ignore_ascii_case(key, "stricthostkeychecking") { return .Some(.StrictHostKeyChecking) }
+        if eq_ignore_ascii_case(key, "sendenv") { return .Some(.SendEnv) }
+        if eq_ignore_ascii_case(key, "setenv") { return .Some(.SetEnv) }
+        if eq_ignore_ascii_case(key, "syslogfacility") { return .Some(.SyslogFacility) }
+        if eq_ignore_ascii_case(key, "sessiontype") { return .Some(.SessionType) }
+        if eq_ignore_ascii_case(key, "securitykeyprovider") { return .Some(.SecurityKeyProvider) }
+        if eq_ignore_ascii_case(key, "stdinnull") { return .Some(.StdinNull) }
+        if eq_ignore_ascii_case(key, "skeyauthentication") { return .Some(.KbdInteractiveAuthentication) }
+        if eq_ignore_ascii_case(key, "smartcarddevice") { return .Some(.Pkcs11Provider) }
+        if eq_ignore_ascii_case(key, "streamlocalbindmask") || eq_ignore_ascii_case(key, "streamlocalbindunlink") {
+            return .Some(.UnsupportedKnown)
+        }
+        return .None
+    }
+    if first == 0x66u8 { // 'f'
+        if eq_ignore_ascii_case(key, "forwardagent") { return .Some(.ForwardAgent) }
+        if eq_ignore_ascii_case(key, "forwardx11") { return .Some(.ForwardX11) }
+        if eq_ignore_ascii_case(key, "forwardx11timeout") { return .Some(.ForwardX11Timeout) }
+        if eq_ignore_ascii_case(key, "forwardx11trusted") { return .Some(.ForwardX11Trusted) }
+        if eq_ignore_ascii_case(key, "fingerprinthash") { return .Some(.FingerprintHash) }
+        if eq_ignore_ascii_case(key, "forkafterauthentication") { return .Some(.ForkAfterAuthentication) }
+        if eq_ignore_ascii_case(key, "fallbacktorsh") { return .Some(.UnsupportedKnown) }
+        return .None
+    }
+    if first == 0x6Du8 { // 'm'
+        if eq_ignore_ascii_case(key, "macs") { return .Some(.Macs) }
+        if eq_ignore_ascii_case(key, "match") { return .Some(.Match) }
+        return .None
+    }
+    if first == 0x6Bu8 { // 'k'
+        if eq_ignore_ascii_case(key, "kexalgorithms") { return .Some(.KexAlgorithms) }
+        if eq_ignore_ascii_case(key, "keepalive") { return .Some(.TcpKeepAlive) }
+        if eq_ignore_ascii_case(key, "kbdinteractiveauthentication") { return .Some(.KbdInteractiveAuthentication) }
+        if eq_ignore_ascii_case(key, "kbdinteractivedevices") { return .Some(.KbdInteractiveDevices) }
+        if eq_ignore_ascii_case(key, "knownhostscommand") { return .Some(.KnownHostsCommand) }
+        if eq_ignore_ascii_case(key, "kerberosauthentication") || eq_ignore_ascii_case(key, "kerberostgtpassing") {
+            return .Some(.UnsupportedKnown)
+        }
+        return .None
+    }
+    if first == 0x62u8 { // 'b'
+        if eq_ignore_ascii_case(key, "bindaddress") { return .Some(.BindAddress) }
+        if eq_ignore_ascii_case(key, "bindinterface") { return .Some(.BindInterface) }
+        if eq_ignore_ascii_case(key, "batchmode") { return .Some(.BatchMode) }
+        return .None
+    }
+    if first == 0x74u8 { // 't'
+        if eq_ignore_ascii_case(key, "tcpkeepalive") { return .Some(.TcpKeepAlive) }
+        if eq_ignore_ascii_case(key, "tunnel") { return .Some(.Tunnel) }
+        if eq_ignore_ascii_case(key, "tag") { return .Some(.Tag) }
+        if eq_ignore_ascii_case(key, "tisauthentication") { return .Some(.KbdInteractiveAuthentication) }
+        if eq_ignore_ascii_case(key, "tunneldevice") { return .Some(.UnsupportedKnown) }
+        return .None
+    }
+    if first == 0x61u8 { // 'a'
+        if eq_ignore_ascii_case(key, "addkeystoagent") { return .Some(.AddKeysToAgent) }
+        if eq_ignore_ascii_case(key, "addressfamily") { return .Some(.AddressFamily) }
+        if eq_ignore_ascii_case(key, "afstokenpassing") { return .Some(.UnsupportedKnown) }
+        return .None
+    }
+    if first == 0x6Cu8 { // 'l'
+        if eq_ignore_ascii_case(key, "localforward") { return .Some(.LocalForward) }
+        if eq_ignore_ascii_case(key, "localcommand") { return .Some(.LocalCommand) }
+        if eq_ignore_ascii_case(key, "loglevel") { return .Some(.LogLevel) }
+        if eq_ignore_ascii_case(key, "logverbose") { return .Some(.LogVerbose) }
+        return .None
+    }
+    if first == 0x72u8 { // 'r'
+        if eq_ignore_ascii_case(key, "remoteforward") { return .Some(.RemoteForward) }
+        if eq_ignore_ascii_case(key, "remotecommand") { return .Some(.RemoteCommand) }
+        if eq_ignore_ascii_case(key, "requesttty") { return .Some(.RequestTty) }
+        if eq_ignore_ascii_case(key, "requiredrsasize") { return .Some(.RequiredRsaSize) }
+        if eq_ignore_ascii_case(key, "revokedhostkeys") { return .Some(.RevokedHostKeys) }
+        if eq_ignore_ascii_case(key, "refuseconnection") { return .Some(.RefuseConnection) }
+        if eq_ignore_ascii_case(key, "rekeylimit")
+            || eq_ignore_ascii_case(key, "rhostsauthentication")
+            || eq_ignore_ascii_case(key, "rhostsrsaauthentication")
+            || eq_ignore_ascii_case(key, "rsaauthentication")
+        {
+            return .Some(.UnsupportedKnown)
+        }
+        return .None
+    }
+    if first == 0x64u8 { // 'd'
+        if eq_ignore_ascii_case(key, "dynamicforward") { return .Some(.DynamicForward) }
+        if eq_ignore_ascii_case(key, "dsaauthentication") { return .Some(.PubkeyAuthentication) }
+        return .None
+    }
+    if first == 0x67u8 { // 'g'
+        if eq_ignore_ascii_case(key, "gatewayports") { return .Some(.GatewayPorts) }
+        if eq_ignore_ascii_case(key, "globalknownhostsfile") { return .Some(.GlobalKnownHostsFile) }
+        if eq_ignore_ascii_case(key, "gssapiauthentication") { return .Some(.GssapiAuthentication) }
+        if eq_ignore_ascii_case(key, "gssapidelegatecredentials") { return .Some(.GssapiDelegateCredentials) }
+        if eq_ignore_ascii_case(key, "globalknownhostsfile2") { return .Some(.UnsupportedKnown) }
+        return .None
+    }
+    if first == 0x65u8 { // 'e'
+        if eq_ignore_ascii_case(key, "exitonforwardfailure") { return .Some(.ExitOnForwardFailure) }
+        if eq_ignore_ascii_case(key, "escapechar")
+            || eq_ignore_ascii_case(key, "enableescapecommandline")
+            || eq_ignore_ascii_case(key, "enablesshkeysign")
+        {
+            return .Some(.UnsupportedKnown)
+        }
+        return .None
+    }
+    if first == 0x6Eu8 { // 'n'
+        if eq_ignore_ascii_case(key, "nohostauthenticationforlocalhost") { return .Some(.NoHostAuthenticationForLocalhost) }
+        if eq_ignore_ascii_case(key, "numberofpasswordprompts") { return .Some(.NumberOfPasswordPrompts) }
+        return .None
+    }
+    if first == 0x76u8 { // 'v'
+        if eq_ignore_ascii_case(key, "verifyhostkeydns") { return .Some(.VerifyHostKeyDns) }
+        if eq_ignore_ascii_case(key, "versionaddendum") { return .Some(.VersionAddendum) }
+        if eq_ignore_ascii_case(key, "visualhostkey") { return .Some(.VisualHostKey) }
+        return .None
+    }
+    if first == 0x77u8 { // 'w'
+        if eq_ignore_ascii_case(key, "warnweakcrypto") { return .Some(.WarnWeakCrypto) }
+        return .None
+    }
+    if first == 0x78u8 { // 'x'
+        if eq_ignore_ascii_case(key, "xauthlocation") { return .Some(.XAuthLocation) }
+        return .None
+    }
+    if first == 0x6Fu8 { // 'o'
+        if eq_ignore_ascii_case(key, "obscurekeystroketiming") { return .Some(.UnsupportedKnown) }
+        return .None
+    }
+    .None
+}

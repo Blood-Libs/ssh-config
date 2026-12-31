@@ -1,0 +1,687 @@
+/// Comprehensive unit tests for `parser.blood`, `query.blood`, `types.blood`,
+/// and `writer.blood` — full `ssh2-config 0.10.0` + OpenSSH `ssh_config(5)` parity.
+namespace ssh_config
+
+test "parse_and_query_upstream_assets_ssh_config" {
+    let cfg_str: str = """
+# ssh config example
+
+# Command line options, overriding host-specific options
+Compression           yes
+ConnectionAttempts    10
+ConnectTimeout        60
+ServerAliveInterval   40
+TcpKeepAlive          yes
+
+# Host configuration
+
+Host 192.168.*.*    172.26.*.*      !192.168.1.30
+    User            omar
+    ForwardAgent    yes
+    BindAddress     10.8.0.10
+    BindInterface   tun0
+    Ciphers         +aes128-cbc,aes192-cbc,aes256-cbc
+    Macs            +hmac-sha1-etm@openssh.com
+
+Host tostapane
+    User            ciro-esposito
+    HostName        192.168.24.32
+    RemoteForward   88
+    Compression     no
+    Port            2222
+
+Host    192.168.1.30
+    User            nutellaro
+    RemoteForward   123
+
+Host *
+    Ciphers         aes128-ctr,aes192-ctr,aes256-ctr
+    KexAlgorithms   diffie-hellman-group-exchange-sha256
+    MACs            hmac-sha2-512,hmac-sha2-256,hmac-ripemd160
+"""
+    let cfg: SshConfig = parse(cfg_str)?
+
+    // 1. 192.168.1.10 matches global + first Host + Host *
+    let p1: HostParams = cfg.query("192.168.1.10")
+    assert p1.compression == .Some(true)
+    assert p1.connection_attempts == .Some(10u64)
+    assert p1.connect_timeout_secs == .Some(60u64)
+    assert p1.server_alive_interval_secs == .Some(40u64)
+    assert p1.tcp_keep_alive == .Some(.Yes)
+    assert p1.user == .Some("omar")
+    assert p1.forward_agent == .Some(.Yes)
+    assert p1.bind_address == .Some("10.8.0.10")
+    assert p1.bind_interface == .Some("tun0")
+    // Ciphers: 6 OpenSSH defaults + 3 appended = 9
+    assert p1.ciphers.algos.len() == 9u64
+    assert p1.ciphers.algos.get_view(6u64) == .Some("aes128-cbc")
+    // Macs: hmac-sha1-etm@openssh.com is already in OpenSSH defaults (10), so no duplicate!
+    assert p1.mac.algos.len() == 10u64
+    // KexAlgorithms falls through to Host *
+    assert p1.kex_algorithms.algos.len() == 1u64
+    assert p1.kex_algorithms.algos.get_view(0u64) == .Some("diffie-hellman-group-exchange-sha256")
+
+    // 2. tostapane: global Compression=yes wins over tostapane's Compression=no!
+    let p2: HostParams = cfg.query("tostapane")
+    assert p2.compression == .Some(true)
+    assert p2.user == .Some("ciro-esposito")
+    assert p2.host_name == .Some("192.168.24.32")
+    assert p2.port == .Some(2222u16)
+    assert p2.remote_forward.len() == 1u64
+    assert p2.ciphers.algos.len() == 3u64
+
+    // 3. 192.168.1.30: negated in block 1, matches block 3 + Host *
+    let p3: HostParams = cfg.query("192.168.1.30")
+    assert p3.user == .Some("nutellaro")
+    assert p3.bind_address.is_none()
+    assert p3.remote_forward.len() == 1u64
+    assert p3.mac.algos.len() == 3u64
+}
+
+test "first_match_wins_scalars_within_and_across_blocks" {
+    let cfg_str: str = """
+Host api-01.prod
+    User alice
+    User bob
+    Port 2201
+    Port 2202
+
+Host *.prod
+    User prod-default
+    Port 2222
+    ConnectTimeout 15
+    ServerAliveInterval 30
+    ServerAliveCountMax 5
+
+Host *
+    User fallback
+    Port 22
+    ConnectTimeout 60
+    Compression no
+"""
+    let cfg: SshConfig = parse(cfg_str)?
+
+    let p_api: HostParams = cfg.query("api-01.prod")
+    assert p_api.user == .Some("alice")
+    assert p_api.port == .Some(2201u16)
+    assert p_api.connect_timeout_secs == .Some(15u64)
+    assert p_api.server_alive_interval_secs == .Some(30u64)
+    assert p_api.server_alive_count_max == .Some(5u64)
+    assert p_api.compression == .Some(false)
+
+    let p_other: HostParams = cfg.query("worker-99.prod")
+    assert p_other.user == .Some("prod-default")
+    assert p_other.port == .Some(2222u16)
+    assert p_other.connect_timeout_secs == .Some(15u64)
+    assert p_other.compression == .Some(false)
+
+    let p_unknown: HostParams = cfg.query("random.local")
+    assert p_unknown.user == .Some("fallback")
+    assert p_unknown.port == .Some(22u16)
+    assert p_unknown.connect_timeout_secs == .Some(60u64)
+}
+
+test "accumulative_directives_identity_cert_forwards_env" {
+    let cfg_str: str = """
+Host web-01.prod
+    IdentityFile /opt/keys/web01
+    CertificateFile /opt/certs/web01-cert.pub
+    LocalForward 8080 127.0.0.1:80
+    RemoteForward [::1]:9090 localhost:9000
+    DynamicForward 1080
+    SendEnv LANG LC_* FOO
+    SetEnv ENV=prod REGION=us-east-1
+
+Host *.prod
+    IdentityFile /opt/keys/prod_shared
+    IdentityFile /opt/keys/prod_backup
+    CertificateFile /opt/certs/prod-ca-cert.pub
+    LocalForward /tmp/local.sock /tmp/remote.sock
+    RemoteForward 9443
+    SendEnv -LC_* BAR
+    SetEnv ENV=ignored TEAM=platform
+
+Host *
+    IdentityFile /opt/keys/default_ed25519
+"""
+    let cfg: SshConfig = parse(cfg_str)?
+    let p: HostParams = cfg.query("web-01.prod")
+
+    assert p.identity_file.len() == 4u64
+    assert p.identity_file.get_view(0u64) == .Some("/opt/keys/web01")
+    assert p.identity_file.get_view(1u64) == .Some("/opt/keys/prod_shared")
+    assert p.identity_file.get_view(2u64) == .Some("/opt/keys/prod_backup")
+    assert p.identity_file.get_view(3u64) == .Some("/opt/keys/default_ed25519")
+
+    assert p.certificate_file.len() == 2u64
+    assert p.certificate_file.get_view(0u64) == .Some("/opt/certs/web01-cert.pub")
+    assert p.certificate_file.get_view(1u64) == .Some("/opt/certs/prod-ca-cert.pub")
+
+    assert p.local_forward.len() == 2u64
+    assert p.remote_forward.len() == 2u64
+    assert p.dynamic_forward.len() == 1u64
+
+    // SendEnv: LANG, LC_*, FOO -> remove LC_* -> add BAR => [LANG, FOO, BAR]
+    assert p.send_env.len() == 3u64
+    assert p.send_env.get_view(0u64) == .Some("LANG")
+    assert p.send_env.get_view(1u64) == .Some("FOO")
+    assert p.send_env.get_view(2u64) == .Some("BAR")
+
+    // SetEnv: ENV=prod wins over ENV=ignored; TEAM=platform accumulated
+    assert p.set_env.len() == 3u64
+    if p.set_env.get_view(0u64) is .Some(e0) {
+        assert bytes_eq(e0.name, "ENV")
+        assert bytes_eq(e0.value, "prod")
+    } else { assert false }
+    if p.set_env.get_view(2u64) is .Some(e2) {
+        assert bytes_eq(e2.name, "TEAM")
+        assert bytes_eq(e2.value, "platform")
+    } else { assert false }
+}
+
+test "algorithms_plus_minus_caret_and_set_modifiers" {
+    let cfg_str: str = """
+Host append-host
+    Ciphers +aes256-cbc,aes128-ctr
+
+Host head-host
+    Ciphers ^aes256-cbc
+
+Host exclude-host
+    Ciphers -aes128-ctr,aes192-ctr
+
+Host set-host
+    Ciphers chacha20-poly1305@openssh.com
+
+Host *
+    Ciphers aes256-ctr
+"""
+    let cfg: SshConfig = parse(cfg_str)?
+
+    // Default has 6 ciphers (including aes128-ctr); +aes256-cbc,aes128-ctr adds only aes256-cbc -> 7
+    let p_app: HostParams = cfg.query("append-host")
+    assert p_app.ciphers.algos.len() == 7u64
+    assert p_app.ciphers.algos.get_view(6u64) == .Some("aes256-cbc")
+
+    // Head puts aes256-cbc at index 0 followed by 6 defaults -> 7
+    let p_head: HostParams = cfg.query("head-host")
+    assert p_head.ciphers.algos.len() == 7u64
+    assert p_head.ciphers.algos.get_view(0u64) == .Some("aes256-cbc")
+    assert p_head.ciphers.algos.get_view(1u64) == .Some("chacha20-poly1305@openssh.com")
+
+    // Exclude removes aes128-ctr and aes192-ctr from 6 -> 4
+    let p_exc: HostParams = cfg.query("exclude-host")
+    assert p_exc.ciphers.algos.len() == 4u64
+    assert !str_slice_contains(p_exc.ciphers.algos.view_of(), "aes128-ctr")
+    assert !str_slice_contains(p_exc.ciphers.algos.view_of(), "aes192-ctr")
+
+    // Explicit replace
+    let p_set: HostParams = cfg.query("set-host")
+    assert p_set.ciphers.algos.len() == 1u64
+    assert p_set.ciphers.algos.get_view(0u64) == .Some("chacha20-poly1305@openssh.com")
+
+    // Fallback
+    let p_fb: HostParams = cfg.query("other")
+    assert p_fb.ciphers.algos.len() == 1u64
+    assert p_fb.ciphers.algos.get_view(0u64) == .Some("aes256-ctr")
+}
+
+test "all_typed_directives_and_openssh_convtime" {
+    let cfg_str: str = """
+Host full-host
+    HostName 10.20.30.40
+    User ops
+    Port 2222
+    IdentitiesOnly yes
+    PreferredAuthentications publickey,keyboard-interactive
+    PubkeyAuthentication host-bound
+    PasswordAuthentication no
+    KbdInteractiveAuthentication false
+    AddKeysToAgent confirm 5m
+    IdentityAgent /run/user/1000/ssh.sock
+    ProxyJump bastion1,bastion2
+    ProxyCommand ssh -W %h:%p bastion # keep comment verbatim
+    ForwardAgent $$SSH_AUTH_SOCK
+    ForwardX11 yes
+    ForwardX11Timeout 1h30m
+    ControlMaster autoask
+    ControlPath ~/.ssh/cm-%r@%h:%p
+    ControlPersist 10m
+    StrictHostKeyChecking accept-new
+    UserKnownHostsFile /etc/ssh/kh1 /etc/ssh/kh2
+    Compression true
+    HashKnownHosts yes
+    AddressFamily inet6
+    ConnectTimeout 2m30s
+    ConnectionAttempts 4
+    ServerAliveInterval 45s
+    ServerAliveCountMax 3
+    TCPKeepAlive all
+    IPQoS af21 cs1
+    RequestTTY force
+    RemoteCommand tmux attach || tmux new
+    Include conf.d/*.conf
+    LogLevel DEBUG2
+    SyslogFacility LOCAL3
+    Protocol 2
+    CompressionLevel 6
+"""
+    let cfg: SshConfig = parse_with(cfg_str, ParseRule.strict(), DefaultAlgorithms.openssh(), .Some("/home/ops"))?
+    let p: HostParams = cfg.query("full-host")
+
+    assert p.host_name == .Some("10.20.30.40")
+    assert p.user == .Some("ops")
+    assert p.port == .Some(2222u16)
+    assert p.identities_only == .Some(true)
+    assert p.preferred_authentications == .Some("publickey,keyboard-interactive")
+    assert p.pubkey_authentication == .Some(.HostBound)
+    assert p.password_authentication == .Some(false)
+    assert p.kbd_interactive_authentication == .Some(false)
+    assert p.add_keys_to_agent == .Some(.Confirm { lifetime_secs: .Some(300u64) })
+    assert p.identity_agent == .Some("/run/user/1000/ssh.sock")
+    assert p.proxy_jump == .Some(["bastion1", "bastion2"])
+    assert p.proxy_command == .Some("ssh -W %h:%p bastion # keep comment verbatim")
+    assert p.forward_agent == .Some(.Socket { path: "$$SSH_AUTH_SOCK" })
+    assert p.forward_x11 == .Some(true)
+    assert p.forward_x11_timeout_secs == .Some(5400u64)
+    assert p.control_master == .Some(.Autoask)
+    assert p.control_persist == .Some(.Timeout { secs: 600u64 })
+    assert p.strict_host_key_checking == .Some(.AcceptNew)
+    assert p.user_known_hosts_file == .Some(["/etc/ssh/kh1", "/etc/ssh/kh2"])
+    assert p.compression == .Some(true)
+    assert p.hash_known_hosts == .Some(true)
+    assert p.address_family == .Some(.Inet6)
+    assert p.connect_timeout_secs == .Some(150u64)
+    assert p.connection_attempts == .Some(4u64)
+    assert p.server_alive_interval_secs == .Some(45u64)
+    assert p.server_alive_count_max == .Some(3u64)
+    assert p.tcp_keep_alive == .Some(.All)
+    assert p.ip_qos == .Some(IpQos { interactive: "af21", bulk: .Some("cs1") })
+    assert p.request_tty == .Some(.Force)
+    assert p.remote_command == .Some("tmux attach || tmux new")
+    assert p.include_paths == ["conf.d/*.conf"]
+    assert p.log_level == .Some(.Debug2)
+    assert p.syslog_facility == .Some(.Local3)
+    // Deprecated / unsupported OpenSSH fields preserved in unsupported_fields even in strict mode!
+    assert p.unsupported_fields.len() == 2u64
+}
+
+test "tilde_home_expansion_and_tilde_user_preservation" {
+    let cfg_str: str = """
+Host dev
+    IdentityFile ~/.ssh/id_ed25519
+    IdentityFile ~bob/.ssh/id_rsa
+    IdentityFile /etc/ssh/id_sys
+"""
+    let cfg: SshConfig = parse_with(cfg_str, ParseRule.strict(), DefaultAlgorithms.empty(), .Some("/home/alice"))?
+    let p: HostParams = cfg.query("dev")
+    assert p.identity_file.len() == 3u64
+    assert p.identity_file.get_view(0u64) == .Some("/home/alice/.ssh/id_ed25519")
+    assert p.identity_file.get_view(1u64) == .Some("~bob/.ssh/id_rsa")
+    assert p.identity_file.get_view(2u64) == .Some("/etc/ssh/id_sys")
+}
+
+test "parse_rule_strict_vs_allow_unknown_and_ignore_unknown" {
+    let unknown_cfg: str = """
+Host myhost
+    User alice
+    CustomVendorFlag enable 42
+"""
+    // Strict rejects unknown keyword
+    let strict_res: Result<SshConfig, SshConfigError> = try parse_with(
+        unknown_cfg,
+        ParseRule.strict(),
+        DefaultAlgorithms.empty(),
+        .None,
+    )
+    assert strict_res is .Err(.UnknownField { line: 3u64, .. })
+
+    // AllowUnknownFields accepts and stores in ignored_fields
+    let allowed: SshConfig = parse_with(unknown_cfg, ParseRule.allow_unknown_fields(), DefaultAlgorithms.empty(), .None)?
+    let p: HostParams = allowed.query("myhost")
+    assert p.user == .Some("alice")
+    assert p.ignored_fields.len() == 1u64
+    if p.ignored_fields.get_view(0u64) is .Some(f) {
+        assert bytes_eq(f.name, "CustomVendorFlag")
+        assert f.args.len() == 2u64
+    } else { assert false }
+
+    // Global IgnoreUnknown propagates into Host blocks in strict mode
+    let ig_cfg: str = """
+IgnoreUnknown CustomVendor*,OtherOpt
+
+Host myhost
+    CustomVendorFlag enable
+    User alice
+"""
+    let ig_parsed: SshConfig = parse(ig_cfg)?
+    let pi: HostParams = ig_parsed.query("myhost")
+    assert pi.user == .Some("alice")
+    assert pi.ignored_fields.len() == 1u64
+}
+
+test "match_blocks_host_user_localuser_and_final_pass" {
+    let cfg_str: str = """
+Host app
+    HostName %h.prod.internal
+    User deploy
+
+Match host *.prod.internal user deploy
+    Port 2222
+    Compression yes
+
+Match localuser alice !user root
+    ForwardAgent yes
+
+Match final host app.prod.internal
+    ConnectTimeout 10
+"""
+    let cfg: SshConfig = parse(cfg_str)?
+
+    // Query without localuser: Match host+user applies, Match localuser skipped, Match final runs pass 2
+    let p1: HostParams = cfg.query("app")
+    assert p1.host_name == .Some("%h.prod.internal")
+    assert p1.user == .Some("deploy")
+    assert p1.port == .Some(2222u16)
+    assert p1.compression == .Some(true)
+    assert p1.forward_agent.is_none()
+    assert p1.connect_timeout_secs == .Some(10u64)
+
+    // Query with local_user = alice
+    let q: HostQuery = HostQuery.new("app")
+    q.with_local_user("alice")
+    let p2: HostParams = cfg.query_with(q)
+    assert p2.forward_agent == .Some(.Yes)
+
+    // Query with user = root (negated !user root fails)
+    let q_root: HostQuery = HostQuery.new("app")
+    q_root.with_user("root")
+    q_root.with_local_user("alice")
+    let p3: HostParams = cfg.query_with(q_root)
+    assert p3.port.is_none()
+    assert p3.forward_agent.is_none()
+}
+
+test "token_expander_all_openssh_tokens" {
+    let ctx: TokenContext = TokenContext {
+        remote_host: "10.42.1.15",
+        original_host: "prod-api",
+        port: 2222u16,
+        remote_user: "deploy",
+        local_user: "leo",
+        home_dir: "/home/leo",
+        local_host: "workstation.corp.local",
+        short_local_host: "",
+    }
+    let tmpl: str = "%d/.ssh/cm-%r@%h:%p-orig-%n-from-%u@%L(%l)-100%%-%z"
+    let got: str = expand_tokens(tmpl, ctx)
+    let want: str = "/home/leo/.ssh/cm-deploy@10.42.1.15:2222-orig-prod-api-from-leo@workstation(workstation.corp.local)-100%-%z"
+    assert bytes_eq(got, want)
+
+    // Zero-alloc buffer variant matches byte-for-byte
+    let out: [u8; 256] = [0u8; 256]
+    let n: u64 = expand_tokens_into(tmpl, ctx, mut out)?
+    assert bytes_eq(out[0u64..n], want)
+
+    // BufferTooSmall reported cleanly
+    let small: [u8; 8] = [0u8; 8]
+    let small_res: Result<u64, SshConfigError> = try expand_tokens_into(tmpl, ctx, mut small)
+    assert small_res is .Err(.BufferTooSmall { .. })
+}
+
+test "resolve_borrowed_handle_matches_full_query" {
+    let cfg_str: str = """
+Compression yes
+ServerAliveInterval 30
+
+Host *.prod.internal !bastion.prod.internal
+    User prod-ops
+    Port 2222
+    ForwardAgent /run/ssh.sock
+    IdentityFile /opt/keys/prod1
+    Ciphers +aes256-cbc
+    MACs -hmac-sha1
+
+Host db-??.prod.internal
+    HostName 10.99.0.10
+    BindAddress 10.99.0.1
+    IdentityFile /opt/keys/db_key
+    KexAlgorithms ^curve25519-sha256
+
+Host *
+    User fallback
+    Port 22
+    ConnectTimeout 15
+    TCPKeepAlive yes
+    IdentityFile /opt/keys/default
+    HostKeyAlgorithms ssh-ed25519,rsa-sha2-512
+"""
+    let cfg: SshConfig = parse(cfg_str)?
+    let hosts: [str; 3] = ["db-01.prod.internal", "bastion.prod.internal", "dev.local"]
+    let hi: u64 = 0u64
+    while hi < 3u64 {
+        let h: str = hosts[hi].clone()
+        let full: HostParams = cfg.query(h)
+        let res: QueryResolution = cfg.resolve(h)
+
+        if full.host_name is .Some(s) { assert res.host_name(cfg) == .Some(s) }
+        else { assert res.host_name(cfg).is_none() }
+
+        if full.user is .Some(s) { assert res.user(cfg) == .Some(s) }
+        else { assert res.user(cfg).is_none() }
+
+        assert res.port == full.port
+        assert res.compression == full.compression
+        assert res.connect_timeout_secs == full.connect_timeout_secs
+        assert res.server_alive_interval_secs == full.server_alive_interval_secs
+        assert res.tcp_keep_alive == full.tcp_keep_alive
+        assert res.identity_file_count(cfg) == full.identity_file.len()
+        assert res.ciphers(cfg).len() == full.ciphers.algos.len()
+        assert res.mac(cfg).len() == full.mac.algos.len()
+        assert res.kex_algorithms(cfg).len() == full.kex_algorithms.algos.len()
+        assert res.host_key_algorithms(cfg).len() == full.host_key_algorithms.algos.len()
+        hi += 1u64
+    }
+}
+
+test "canonical_writer_builder_and_full_roundtrip" {
+    let w: SshConfigWriter = SshConfigWriter.new()
+    w.comment("Global defaults")
+    w.compression(true)
+    w.tcp_keep_alive(.Yes)
+
+    w.host(["*.prod.internal", "!bastion.prod.internal"])
+    w.host_name("10.10.0.5")
+    w.user("deploy")
+    w.port(2222u16)
+    w.identity_file("/opt/keys/prod key #1")
+    w.identities_only(true)
+    w.forward_agent(.Yes)
+    w.connect_timeout(20u64)
+    w.server_alive_interval(30u64)
+    w.server_alive_count_max(3u64)
+    w.strict_host_key_checking(.AcceptNew)
+    w.proxy_jump(["bastion1", "bastion2"])
+    w.bind_address("10.0.0.1")
+
+    let text: str = w.finish()
+    let parsed: SshConfig = parse(text)?
+    let serialized: str = write_config(parsed)
+    let reparsed: SshConfig = parse(serialized)?
+
+    let p1: HostParams = parsed.query("app.prod.internal")
+    let p2: HostParams = reparsed.query("app.prod.internal")
+    assert p1 == p2
+    assert p1.host_name == .Some("10.10.0.5")
+    assert p1.identity_file.get_view(0u64) == .Some("/opt/keys/prod key #1")
+    assert p1.proxy_jump == .Some(["bastion1", "bastion2"])
+
+    // Negated bastion should NOT get prod settings
+    let pb: HostParams = reparsed.query("bastion.prod.internal")
+    assert pb.host_name.is_none()
+    assert pb.compression == .Some(true)
+}
+
+test "reject_invalid_values_strictly" {
+    let r_port: Result<SshConfig, SshConfigError> = try parse("Host a\n  Port 70000\n")
+    assert r_port is .Err(.ExpectedPort { .. })
+
+    let r_bool: Result<SshConfig, SshConfigError> = try parse("Host a\n  Compression maybe\n")
+    assert r_bool is .Err(.ExpectedBoolean { .. })
+
+    let r_time: Result<SshConfig, SshConfigError> = try parse("Host a\n  ConnectTimeout 5x\n")
+    assert r_time is .Err(.ExpectedTime { .. })
+
+    let r_fwd: Result<SshConfig, SshConfigError> = try parse("Host a\n  LocalForward 8080\n")
+    assert r_fwd is .Err(.InvalidForward { .. })
+
+    let r_fa: Result<SshConfig, SshConfigError> = try parse("Host a\n  ForwardAgent $$BAD-NAME\n")
+    assert r_fa is .Err(.UnsupportedValue { .. })
+
+    let r_ma: Result<SshConfig, SshConfigError> = try parse("Match host a user b all\n  Port 22\n")
+    assert r_ma is .Err(.MatchAllNotAlone { .. })
+}
+
+test "openssh_keyword_aliases_and_case_insensitivity" {
+    let cfg_str: str = """
+HOST ALIAS-BOX
+    keepalive transport
+    IdentityFile2 /opt/keys/legacy_id
+    PubkeyAcceptedKeyTypes +ssh-rsa
+    HostbasedKeyTypes -ssh-ed25519
+    ChallengeResponseAuthentication no
+    DSAAuthentication unbound
+    SmartcardDevice /usr/lib/pkcs11.so
+    SKeyAuthentication yes
+    TISAuthentication yes
+"""
+    let cfg: SshConfig = parse(cfg_str)?
+    let p: HostParams = cfg.query("ALIAS-BOX")
+    assert p.tcp_keep_alive == .Some(.Yes)
+    assert p.identity_file == ["/opt/keys/legacy_id"]
+    assert str_slice_contains(p.pubkey_accepted_algorithms.algos.view_of(), "ssh-rsa")
+    assert !str_slice_contains(p.hostbased_accepted_algorithms.algos.view_of(), "ssh-ed25519")
+    // ChallengeResponseAuthentication=no won first over SKey/TIS=yes
+    assert p.kbd_interactive_authentication == .Some(false)
+    assert p.pubkey_authentication == .Some(.Unbound)
+    assert p.pkcs11_provider == .Some("/usr/lib/pkcs11.so")
+}
+
+test "convtime_and_none_time_directives" {
+    assert parse_openssh_time_secs("0") == .Some(0u64)
+    assert parse_openssh_time_secs("90") == .Some(90u64)
+    assert parse_openssh_time_secs("1.5s") == .Some(1u64)
+    assert parse_openssh_time_secs("1h30m") == .Some(5400u64)
+    assert parse_openssh_time_secs("1w2d3h4m5s") == .Some(788645u64)
+    assert parse_openssh_time_secs("1.5m").is_none()
+    assert parse_openssh_time_secs("5.").is_none()
+    assert parse_openssh_time_secs("5s10s").is_none()
+    assert parse_openssh_time_secs("999999999999").is_none()
+
+    // ConnectTimeout none & ServerAliveInterval none leave fields unset so later Host * applies
+    let cfg_str: str = """
+Host edge
+    ConnectTimeout none
+    ServerAliveInterval none
+
+Host *
+    ConnectTimeout 25
+    ServerAliveInterval 60
+"""
+    let cfg: SshConfig = parse(cfg_str)?
+    let p: HostParams = cfg.query("edge")
+    assert p.connect_timeout_secs == .Some(25u64)
+    assert p.server_alive_interval_secs == .Some(60u64)
+}
+
+test "forward_endpoint_variants_and_roundtrip" {
+    let cfg_str: str = """
+Host tunnel
+    RemoteForward 8080
+    RemoteForward :8081 localhost:80
+    RemoteForward *:8082 [2001:db8::1]:443
+    RemoteForward "/tmp/remote sock" /tmp/local.sock
+    LocalForward 127.0.0.1:5432 10.0.0.5:5432
+    DynamicForward [::1]:1080
+"""
+    let cfg: SshConfig = parse(cfg_str)?
+    let p: HostParams = cfg.query("tunnel")
+    assert p.remote_forward.len() == 4u64
+    assert p.local_forward.len() == 1u64
+    assert p.dynamic_forward.len() == 1u64
+
+    let out: str = write_config(cfg)
+    let cfg2: SshConfig = parse(out)?
+    assert cfg2.query("tunnel") == p
+}
+
+test "match_syntax_variants_and_serializer_roundtrip" {
+    let cfg_str: str = """
+Host web
+    User www
+
+Match host=web*,!web-old
+    Port 2222
+
+Match all
+    Compression yes
+
+Match exec "test -f /tmp/x" localnetwork 10.0.0.0/8 tagged "" !command sftp
+    ConnectTimeout 5
+"""
+    let cfg: SshConfig = parse(cfg_str)?
+    let p_web: HostParams = cfg.query("web")
+    assert p_web.user == .Some("www")
+    assert p_web.port == .Some(2222u16)
+    assert p_web.compression == .Some(true)
+    // Undecidable Match exec block does not apply in pure sans-I/O mode
+    assert p_web.connect_timeout_secs.is_none()
+
+    let p_old: HostParams = cfg.query("web-old")
+    assert p_old.port.is_none()
+    assert p_old.compression == .Some(true)
+
+    // Roundtrip Match blocks through write_config
+    let out: str = write_config(cfg)
+    let cfg2: SshConfig = parse(out)?
+    assert cfg2.query("web") == p_web
+    assert cfg2.query("web-old") == p_old
+}
+
+test "algorithms_rule_edge_cases_and_openssh_defaults_count" {
+    let defaults: DefaultAlgorithms = DefaultAlgorithms.openssh()
+    assert defaults.ciphers.len() == 6u64
+    assert defaults.kex_algorithms.len() == 12u64
+    assert defaults.host_key_algorithms.len() == 18u64
+    assert defaults.mac.len() == 10u64
+    assert defaults.ca_signature_algorithms.len() == 9u64
+    assert defaults.pubkey_accepted_algorithms.len() == 18u64
+
+    // Empty algorithm spec fails
+    let r_empty: Result<AlgorithmsRule, SshConfigError> = try AlgorithmsRule.parse("", 1u64)
+    assert r_empty is .Err(.ExpectedAlgorithms { .. })
+
+    // Whitespace around commas trimmed, second apply is ignored (first-match-wins)
+    let a: Algorithms = Algorithms.new(["aes128-ctr", "aes256-ctr"])
+    let r1: AlgorithmsRule = AlgorithmsRule.parse("+aes192-ctr, aes128-ctr", 1u64)?
+    a.apply(move r1)
+    assert a.algos == ["aes128-ctr", "aes256-ctr", "aes192-ctr"]
+    let r2: AlgorithmsRule = AlgorithmsRule.parse("chacha20-poly1305@openssh.com", 2u64)?
+    a.apply(move r2)
+    assert a.algos == ["aes128-ctr", "aes256-ctr", "aes192-ctr"]
+}
+
+test "empty_config_and_global_only_config" {
+    let empty: SshConfig = parse("")?
+    let pe: HostParams = empty.query("any-host")
+    assert pe.host_name.is_none()
+    assert pe.user.is_none()
+    assert pe.port.is_none()
+    assert pe.ciphers.algos.len() == 6u64
+
+    let glob: SshConfig = parse("User global-user\nPort 2299\n")?
+    let pg: HostParams = glob.query("anything.internal")
+    assert pg.user == .Some("global-user")
+    assert pg.port == .Some(2299u16)
+}
+

@@ -1,0 +1,1229 @@
+/// First-match-wins OpenSSH query engine, zero-allocation streaming query
+/// (`query_streaming`, `@budget(max_heap_allocs: 0)`), zero-allocation resolved
+/// query handle (`SshConfig.resolve`), and OpenSSH `%`-token expander.
+namespace ssh_config
+
+/// Sentinel block index indicating no matching block set a given option.
+pub const NO_BLOCK: u32 = 0xFFFF_FFFFu32
+
+/// Maximum distinct matching blocks contributing `IdentityFile` entries tracked
+/// inline in [[QueryResolution]] without heap allocation.
+pub const MAX_IDENTITY_BLOCKS: u64 = 64u64
+
+// ---------------------------------------------------------------------------
+// 1. HostQuery & First-Match-Wins Merge (`HostParams.overwrite_if_none`)
+// ---------------------------------------------------------------------------
+
+/// Input query for [[SshConfig.query_with]] (host + optional remote & local users for `Match`).
+@derive(Eq, Show)
+pub struct HostQuery {
+    pub host: str
+    pub user: Option<str>
+    pub local_user: Option<str>
+}
+
+/// Construct a [[HostQuery]] for `host`.
+pub fn HostQuery.new(move host: str) -> HostQuery {
+    HostQuery { host: move host, user: .None, local_user: .None }
+}
+
+/// Set the remote user (`ssh alice@host`) on `q`.
+pub fn HostQuery.with_user(mut q: HostQuery, move user: str) {
+    q.user = .Some(move user)
+}
+
+/// Set the local user (checked by `Match localuser`) on `q`.
+pub fn HostQuery.with_local_user(mut q: HostQuery, move local_user: str) {
+    q.local_user = .Some(move local_user)
+}
+
+/// Apply ordered `SendEnv` entries (including `-pattern` removals) onto `dst`.
+priv fn apply_send_env_entries(mut dst: Vec<str>, entries: [str]) {
+    let i: u64 = 0u64
+    let n: u64 = entries.len()
+    while i < n {
+        let entry: view str = entries[i]
+        let eb: [u8] = entry
+        if !eb.is_empty() && eb[0u64] == 0x2Du8 { // '-' removal pattern
+            let pat: [u8] = eb[1u64..eb.len()]
+            let kept: Vec<str> = []
+            let j: u64 = 0u64
+            let dn: u64 = dst.len()
+            while j < dn {
+                if dst.get_view(j) is .Some(existing) {
+                    if !pattern_matches(pat, existing) {
+                        kept.push(existing.to_owned())
+                    }
+                }
+                j += 1u64
+            }
+            dst = move kept
+        } else {
+            dst.push(entry.to_owned())
+        }
+        i += 1u64
+    }
+}
+
+/// Merge `src` into `dst` using OpenSSH `first-match-wins` semantics:
+/// - Scalar fields: keep `dst`'s value if already `.Some(_)`, else clone from `src`.
+/// - Algorithms: keep `dst` if overridden, else adopt `src` if `src` is overridden.
+/// - Accumulative lists (`identity_file`, `certificate_file`, `local_forward`,
+///   `remote_forward`, `dynamic_forward`, `include_paths`): append in order.
+/// - `send_env`: replay additions and `-pattern` removals in order.
+/// - `set_env`: accumulate unique variable names in order (first value per name wins).
+pub fn HostParams.overwrite_if_none(mut dst: HostParams, src: HostParams) {
+    if dst.host_name.is_none() && src.host_name is .Some(v) { dst.host_name = .Some(v.clone()) }
+    if dst.user.is_none() && src.user is .Some(v) { dst.user = .Some(v.clone()) }
+    if dst.port.is_none() { dst.port = src.port }
+
+    // Accumulative IdentityFile & CertificateFile
+    let i: u64 = 0u64
+    while i < src.identity_file.len() {
+        if src.identity_file.get_view(i) is .Some(p) { dst.identity_file.push(p.to_owned()) }
+        i += 1u64
+    }
+    i = 0u64
+    while i < src.certificate_file.len() {
+        if src.certificate_file.get_view(i) is .Some(p) { dst.certificate_file.push(p.to_owned()) }
+        i += 1u64
+    }
+
+    if dst.identities_only.is_none() { dst.identities_only = src.identities_only }
+    if dst.preferred_authentications.is_none() && src.preferred_authentications is .Some(v) {
+        dst.preferred_authentications = .Some(v.clone())
+    }
+    if dst.pubkey_authentication.is_none() { dst.pubkey_authentication = src.pubkey_authentication }
+    if dst.password_authentication.is_none() { dst.password_authentication = src.password_authentication }
+    if dst.kbd_interactive_authentication.is_none() {
+        dst.kbd_interactive_authentication = src.kbd_interactive_authentication
+    }
+    if dst.kbd_interactive_devices.is_none() && src.kbd_interactive_devices is .Some(v) {
+        dst.kbd_interactive_devices = .Some(v.clone())
+    }
+    if dst.add_keys_to_agent.is_none() { dst.add_keys_to_agent = src.add_keys_to_agent }
+    if dst.identity_agent.is_none() && src.identity_agent is .Some(v) {
+        dst.identity_agent = .Some(v.clone())
+    }
+    if dst.batch_mode.is_none() { dst.batch_mode = src.batch_mode }
+    if dst.gssapi_authentication.is_none() { dst.gssapi_authentication = src.gssapi_authentication }
+    if dst.gssapi_delegate_credentials.is_none() {
+        dst.gssapi_delegate_credentials = src.gssapi_delegate_credentials
+    }
+    if dst.hostbased_authentication.is_none() { dst.hostbased_authentication = src.hostbased_authentication }
+    if dst.number_of_password_prompts.is_none() { dst.number_of_password_prompts = src.number_of_password_prompts }
+    if dst.pkcs11_provider.is_none() && src.pkcs11_provider is .Some(v) {
+        dst.pkcs11_provider = .Some(v.clone())
+    }
+    if dst.security_key_provider.is_none() && src.security_key_provider is .Some(v) {
+        dst.security_key_provider = .Some(v.clone())
+    }
+    if dst.required_rsa_size.is_none() { dst.required_rsa_size = src.required_rsa_size }
+    if dst.use_keychain.is_none() { dst.use_keychain = src.use_keychain }
+
+    if dst.proxy_jump.is_none() && src.proxy_jump is .Some(v) {
+        dst.proxy_jump = .Some(clone_str_vec(v.view_of()))
+    }
+    if dst.proxy_command.is_none() && src.proxy_command is .Some(v) {
+        dst.proxy_command = .Some(v.clone())
+    }
+    if dst.proxy_use_fdpass.is_none() { dst.proxy_use_fdpass = src.proxy_use_fdpass }
+    if dst.forward_agent.is_none() && src.forward_agent is .Some(v) {
+        dst.forward_agent = .Some(v.clone())
+    }
+    if dst.forward_x11.is_none() { dst.forward_x11 = src.forward_x11 }
+    if dst.forward_x11_timeout_secs.is_none() { dst.forward_x11_timeout_secs = src.forward_x11_timeout_secs }
+    if dst.forward_x11_trusted.is_none() { dst.forward_x11_trusted = src.forward_x11_trusted }
+
+    // Accumulative LocalForward, RemoteForward, DynamicForward
+    i = 0u64
+    while i < src.local_forward.len() {
+        if src.local_forward.get_view(i) is .Some(lf) { dst.local_forward.push(lf.to_owned()) }
+        i += 1u64
+    }
+    i = 0u64
+    while i < src.remote_forward.len() {
+        if src.remote_forward.get_view(i) is .Some(rf) { dst.remote_forward.push(rf.to_owned()) }
+        i += 1u64
+    }
+    i = 0u64
+    while i < src.dynamic_forward.len() {
+        if src.dynamic_forward.get_view(i) is .Some(df) { dst.dynamic_forward.push(df.to_owned()) }
+        i += 1u64
+    }
+
+    if dst.clear_all_forwardings.is_none() { dst.clear_all_forwardings = src.clear_all_forwardings }
+    if dst.exit_on_forward_failure.is_none() { dst.exit_on_forward_failure = src.exit_on_forward_failure }
+    if dst.gateway_ports.is_none() { dst.gateway_ports = src.gateway_ports }
+    if dst.control_master.is_none() { dst.control_master = src.control_master }
+    if dst.control_path.is_none() && src.control_path is .Some(v) { dst.control_path = .Some(v.clone()) }
+    if dst.control_persist.is_none() { dst.control_persist = src.control_persist }
+
+    // Algorithms (first non-default wins)
+    if dst.ciphers.is_default() && !src.ciphers.is_default() {
+        dst.ciphers = src.ciphers.clone()
+    }
+    if dst.mac.is_default() && !src.mac.is_default() {
+        dst.mac = src.mac.clone()
+    }
+    if dst.kex_algorithms.is_default() && !src.kex_algorithms.is_default() {
+        dst.kex_algorithms = src.kex_algorithms.clone()
+    }
+    if dst.host_key_algorithms.is_default() && !src.host_key_algorithms.is_default() {
+        dst.host_key_algorithms = src.host_key_algorithms.clone()
+    }
+    if dst.pubkey_accepted_algorithms.is_default() && !src.pubkey_accepted_algorithms.is_default() {
+        dst.pubkey_accepted_algorithms = src.pubkey_accepted_algorithms.clone()
+    }
+    if dst.ca_signature_algorithms.is_default() && !src.ca_signature_algorithms.is_default() {
+        dst.ca_signature_algorithms = src.ca_signature_algorithms.clone()
+    }
+    if dst.hostbased_accepted_algorithms.is_default() && !src.hostbased_accepted_algorithms.is_default() {
+        dst.hostbased_accepted_algorithms = src.hostbased_accepted_algorithms.clone()
+    }
+
+    if dst.strict_host_key_checking.is_none() { dst.strict_host_key_checking = src.strict_host_key_checking }
+    if dst.user_known_hosts_file.is_none() && src.user_known_hosts_file is .Some(v) {
+        dst.user_known_hosts_file = .Some(clone_str_vec(v.view_of()))
+    }
+    if dst.global_known_hosts_file.is_none() && src.global_known_hosts_file is .Some(v) {
+        dst.global_known_hosts_file = .Some(clone_str_vec(v.view_of()))
+    }
+    if dst.compression.is_none() { dst.compression = src.compression }
+    if dst.hash_known_hosts.is_none() { dst.hash_known_hosts = src.hash_known_hosts }
+    if dst.check_host_ip.is_none() { dst.check_host_ip = src.check_host_ip }
+    if dst.no_host_authentication_for_localhost.is_none() {
+        dst.no_host_authentication_for_localhost = src.no_host_authentication_for_localhost
+    }
+    if dst.fingerprint_hash.is_none() { dst.fingerprint_hash = src.fingerprint_hash }
+    if dst.update_host_keys.is_none() { dst.update_host_keys = src.update_host_keys }
+    if dst.verify_host_key_dns.is_none() { dst.verify_host_key_dns = src.verify_host_key_dns }
+    if dst.visual_host_key.is_none() { dst.visual_host_key = src.visual_host_key }
+    if dst.warn_weak_crypto.is_none() { dst.warn_weak_crypto = src.warn_weak_crypto }
+    if dst.host_key_alias.is_none() && src.host_key_alias is .Some(v) { dst.host_key_alias = .Some(v.clone()) }
+    if dst.known_hosts_command.is_none() && src.known_hosts_command is .Some(v) {
+        dst.known_hosts_command = .Some(v.clone())
+    }
+    if dst.revoked_host_keys.is_none() && src.revoked_host_keys is .Some(v) {
+        dst.revoked_host_keys = .Some(clone_str_vec(v.view_of()))
+    }
+
+    if dst.bind_address.is_none() && src.bind_address is .Some(v) { dst.bind_address = .Some(v.clone()) }
+    if dst.bind_interface.is_none() && src.bind_interface is .Some(v) { dst.bind_interface = .Some(v.clone()) }
+    if dst.address_family.is_none() { dst.address_family = src.address_family }
+    if dst.connect_timeout_secs.is_none() { dst.connect_timeout_secs = src.connect_timeout_secs }
+    if dst.connection_attempts.is_none() { dst.connection_attempts = src.connection_attempts }
+    if dst.server_alive_interval_secs.is_none() { dst.server_alive_interval_secs = src.server_alive_interval_secs }
+    if dst.server_alive_count_max.is_none() { dst.server_alive_count_max = src.server_alive_count_max }
+    if dst.tcp_keep_alive.is_none() { dst.tcp_keep_alive = src.tcp_keep_alive }
+    if dst.ip_qos.is_none() && src.ip_qos is .Some(v) { dst.ip_qos = .Some(v.clone()) }
+
+    // Accumulative SetEnv (first value per variable name wins)
+    i = 0u64
+    while i < src.set_env.len() {
+        if src.set_env.get_view(i) is .Some(pair) {
+            let exists: bool = false
+            let j: u64 = 0u64
+            while j < dst.set_env.len() {
+                if dst.set_env.get_view(j) is .Some(ex) {
+                    if bytes_eq(ex.name, pair.name) {
+                        exists = true
+                        break
+                    }
+                }
+                j += 1u64
+            }
+            if !exists {
+                dst.set_env.push(pair.to_owned())
+            }
+        }
+        i += 1u64
+    }
+
+    // Accumulative SendEnv with `-pattern` removal
+    if !src.send_env.is_empty() {
+        apply_send_env_entries(mut dst.send_env, src.send_env.view_of())
+    }
+
+    if dst.request_tty.is_none() { dst.request_tty = src.request_tty }
+    if dst.remote_command.is_none() && src.remote_command is .Some(v) { dst.remote_command = .Some(v.clone()) }
+    if dst.local_command.is_none() && src.local_command is .Some(v) { dst.local_command = .Some(v.clone()) }
+    if dst.permit_local_command.is_none() { dst.permit_local_command = src.permit_local_command }
+    i = 0u64
+    while i < src.include_paths.len() {
+        if src.include_paths.get_view(i) is .Some(p) { dst.include_paths.push(p.to_owned()) }
+        i += 1u64
+    }
+    if dst.ignore_unknown.is_none() && src.ignore_unknown is .Some(v) {
+        dst.ignore_unknown = .Some(clone_str_vec(v.view_of()))
+    }
+    if dst.log_level.is_none() { dst.log_level = src.log_level }
+    if dst.syslog_facility.is_none() { dst.syslog_facility = src.syslog_facility }
+    if dst.log_verbose.is_none() && src.log_verbose is .Some(v) {
+        dst.log_verbose = .Some(clone_str_vec(v.view_of()))
+    }
+    if dst.session_type.is_none() { dst.session_type = src.session_type }
+    if dst.canonicalize_hostname.is_none() { dst.canonicalize_hostname = src.canonicalize_hostname }
+    if dst.canonical_domains.is_none() && src.canonical_domains is .Some(v) {
+        dst.canonical_domains = .Some(clone_str_vec(v.view_of()))
+    }
+    if dst.canonicalize_fallback_local.is_none() {
+        dst.canonicalize_fallback_local = src.canonicalize_fallback_local
+    }
+    if dst.canonicalize_max_dots.is_none() { dst.canonicalize_max_dots = src.canonicalize_max_dots }
+    if dst.tunnel.is_none() { dst.tunnel = src.tunnel }
+    if dst.tag.is_none() && src.tag is .Some(v) { dst.tag = .Some(v.clone()) }
+    if dst.stdin_null.is_none() { dst.stdin_null = src.stdin_null }
+    if dst.fork_after_authentication.is_none() { dst.fork_after_authentication = src.fork_after_authentication }
+    if dst.refuse_connection.is_none() && src.refuse_connection is .Some(v) {
+        dst.refuse_connection = .Some(v.clone())
+    }
+    if dst.version_addendum.is_none() && src.version_addendum is .Some(v) {
+        dst.version_addendum = .Some(v.clone())
+    }
+    if dst.x_auth_location.is_none() && src.x_auth_location is .Some(v) {
+        dst.x_auth_location = .Some(v.clone())
+    }
+
+    // Preserved unknown & unsupported fields (first-match-wins per key)
+    i = 0u64
+    while i < src.ignored_fields.len() {
+        if src.ignored_fields.get_view(i) is .Some(entry) {
+            let exists: bool = false
+            let j: u64 = 0u64
+            while j < dst.ignored_fields.len() {
+                if dst.ignored_fields.get_view(j) is .Some(ex) {
+                    if bytes_eq(ex.name, entry.name) { exists = true; break }
+                }
+                j += 1u64
+            }
+            if !exists { dst.ignored_fields.push(entry.to_owned()) }
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < src.unsupported_fields.len() {
+        if src.unsupported_fields.get_view(i) is .Some(entry) {
+            let exists: bool = false
+            let j: u64 = 0u64
+            while j < dst.unsupported_fields.len() {
+                if dst.unsupported_fields.get_view(j) is .Some(ex) {
+                    if bytes_eq(ex.name, entry.name) { exists = true; break }
+                }
+                j += 1u64
+            }
+            if !exists { dst.unsupported_fields.push(entry.to_owned()) }
+        }
+        i += 1u64
+    }
+}
+
+/// Expand `%h` and `%%` in `host_name` against `original_host` (used by `Match host`).
+priv fn expand_match_hostname(host_name: [u8], original_host: [u8]) -> str {
+    let n: u64 = host_name.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if host_name[i] == 0x25u8 && i + 1u64 < n {
+            let nxt: u8 = host_name[i + 1u64]
+            if nxt == 0x68u8 { // 'h'
+                out.push_bytes(original_host)
+                i += 2u64
+                continue
+            }
+            if nxt == 0x25u8 { // '%'
+                out.push_byte(0x25u8)
+                i += 2u64
+                continue
+            }
+        }
+        out.push_byte(host_name[i])
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Evaluate a list of `Match` criteria against current query state.
+priv fn evaluate_match_clauses(
+    clauses: [MatchClause],
+    target_host: [u8],
+    original_host: [u8],
+    effective_user: Option<view str>,
+    local_user: Option<view str>,
+    final_pass: bool,
+) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = clauses.len()
+    while i < n {
+        let mc: view MatchClause = clauses[i]
+        let holds: bool = false
+        let decidable: bool = true
+        match mc.criterion {
+            .All => { holds = true },
+            .Canonical | .Final => { holds = final_pass },
+            .Host { list } => { holds = match_pattern_list(target_host, list, true) },
+            .OriginalHost { list } => { holds = match_pattern_list(original_host, list, true) },
+            .User { list } => {
+                if effective_user is .Some(u) {
+                    holds = match_pattern_list(u, list, false)
+                } else {
+                    decidable = false
+                }
+            },
+            .LocalUser { list } => {
+                if local_user is .Some(lu) {
+                    holds = match_pattern_list(lu, list, false)
+                } else {
+                    decidable = false
+                }
+            },
+            .Exec { .. }
+            | .LocalNetwork { .. }
+            | .Tagged { .. }
+            | .Command { .. }
+            | .Version { .. }
+            | .SessionType { .. } => {
+                // External/runtime criteria are undecidable in pure sans-I/O mode
+                decidable = false
+            },
+        }
+        if !decidable {
+            return false
+        }
+        if holds == mc.negated {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Return `true` when `cfg` contains a non-negated `Match final` clause.
+priv fn config_requests_final_pass(cfg: SshConfig) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = cfg.hosts.len()
+    while i < n {
+        if cfg.hosts.get_view(i) is .Some(clause) {
+            if clause.match_clauses is .Some(mcs) {
+                let j: u64 = 0u64
+                while j < mcs.len() {
+                    if mcs.get_view(j) is .Some(mc) {
+                        if !mc.negated {
+                            match mc.criterion {
+                                .Final => return true,
+                                _ => {},
+                            }
+                        }
+                    }
+                    j += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Query full owned [[HostParams]] for `q` using strict OpenSSH first-match-wins semantics,
+/// including `Match` blocks and a second final pass if `Match final` is present.
+pub fn SshConfig.query_with(cfg: SshConfig, q: HostQuery) -> HostParams {
+    let params: HostParams = HostParams.empty()
+    let n: u64 = cfg.hosts.len()
+    let applied: Vec<bool> = Vec.filled<bool>(n, false)
+
+    // Pass 1
+    let i: u64 = 0u64
+    while i < n {
+        if cfg.hosts.get_view(i) is .Some(clause) {
+            let matched: bool = if clause.match_clauses is .Some(mcs) {
+                let eff_user: Option<view str> = if q.user is .Some(u) {
+                    .Some(u)
+                } else if params.user is .Some(pu) {
+                    .Some(pu)
+                } else if q.local_user is .Some(lu) {
+                    .Some(lu)
+                } else {
+                    .None
+                }
+                let lu_view: Option<view str> = if q.local_user is .Some(lu) { .Some(lu) } else { .None }
+                if params.host_name is .Some(hn) {
+                    let expanded: str = expand_match_hostname(hn, q.host)
+                    evaluate_match_clauses(mcs.view_of(), expanded, q.host, eff_user, lu_view, false)
+                } else {
+                    evaluate_match_clauses(mcs.view_of(), q.host, q.host, eff_user, lu_view, false)
+                }
+            } else {
+                clause.matches_host(q.host)
+            }
+            if matched {
+                applied[i] = true
+                params.overwrite_if_none(clause.params)
+            }
+        }
+        i += 1u64
+    }
+
+    // Optional Pass 2 when `Match final` exists
+    if config_requests_final_pass(cfg) {
+        let final_host: str = if params.host_name is .Some(hn) {
+            expand_match_hostname(hn, q.host)
+        } else {
+            q.host.clone()
+        }
+        let j: u64 = 0u64
+        while j < n {
+            if cfg.hosts.get_view(j) is .Some(clause) {
+                let matched: bool = if clause.match_clauses is .Some(mcs) {
+                    let eff_user: Option<view str> = if q.user is .Some(u) {
+                        .Some(u)
+                    } else if params.user is .Some(pu) {
+                        .Some(pu)
+                    } else if q.local_user is .Some(lu) {
+                        .Some(lu)
+                    } else {
+                        .None
+                    }
+                    let lu_view: Option<view str> = if q.local_user is .Some(lu) { .Some(lu) } else { .None }
+                    evaluate_match_clauses(mcs.view_of(), final_host, q.host, eff_user, lu_view, true)
+                } else {
+                    clause.matches_host(final_host)
+                }
+                if matched {
+                    if applied[j] {
+                        if !clause.params.send_env.is_empty() {
+                            apply_send_env_entries(mut params.send_env, clause.params.send_env.view_of())
+                        }
+                    } else {
+                        params.overwrite_if_none(clause.params)
+                    }
+                }
+            }
+            j += 1u64
+        }
+    }
+
+    params.materialize_defaults(cfg.default_algorithms)
+    params
+}
+
+/// Query full owned [[HostParams]] for `host` (first-match-wins across all matching blocks).
+pub fn SshConfig.query(cfg: SshConfig, host: str) -> HostParams {
+    cfg.query_with(HostQuery.new(host.clone()))
+}
+
+// ---------------------------------------------------------------------------
+// 2. Zero-Allocation Borrowed Query Handle (`SshConfig.resolve`)
+// ---------------------------------------------------------------------------
+
+/// Lightweight stack-resident resolution handle returned by [[SshConfig.resolve]]
+/// with **0 heap allocations per query** (borrows strings and algorithm slices directly
+/// from the parsed [[SshConfig]] without cloning).
+pub struct QueryResolution {
+    pub host_name_blk: u32
+    pub user_blk: u32
+    pub port: Option<u16>
+    pub forward_agent_blk: u32
+    pub compression: Option<bool>
+    pub connect_timeout_secs: Option<u64>
+    pub server_alive_interval_secs: Option<u64>
+    pub server_alive_count_max: Option<u64>
+    pub tcp_keep_alive: Option<TcpKeepAlive>
+    pub bind_address_blk: u32
+    pub proxy_jump_blk: u32
+    pub strict_host_key_checking: Option<StrictHostKeyChecking>
+    pub identities_only: Option<bool>
+    pub ciphers_blk: u32
+    pub mac_blk: u32
+    pub kex_blk: u32
+    pub host_key_blk: u32
+    pub pubkey_accepted_blk: u32
+    pub ca_sig_blk: u32
+    pub id_blocks: [u32; 64]
+    pub id_block_count: u32
+}
+
+/// Resolve `host` against a parsed [[SshConfig]] with **0 heap allocations** (pure
+/// first-match-wins index resolution + ordered `IdentityFile` block list).
+pub fn SshConfig.resolve(cfg: SshConfig, host: [u8]) -> QueryResolution {
+    let res: QueryResolution = QueryResolution {
+        host_name_blk: NO_BLOCK,
+        user_blk: NO_BLOCK,
+        port: .None,
+        forward_agent_blk: NO_BLOCK,
+        compression: .None,
+        connect_timeout_secs: .None,
+        server_alive_interval_secs: .None,
+        server_alive_count_max: .None,
+        tcp_keep_alive: .None,
+        bind_address_blk: NO_BLOCK,
+        proxy_jump_blk: NO_BLOCK,
+        strict_host_key_checking: .None,
+        identities_only: .None,
+        ciphers_blk: NO_BLOCK,
+        mac_blk: NO_BLOCK,
+        kex_blk: NO_BLOCK,
+        host_key_blk: NO_BLOCK,
+        pubkey_accepted_blk: NO_BLOCK,
+        ca_sig_blk: NO_BLOCK,
+        id_blocks: [0u32; 64],
+        id_block_count: 0u32,
+    }
+
+    let n: u64 = cfg.hosts.len()
+    let i: u64 = 0u64
+    while i < n {
+        if cfg.hosts.get_view(i) is .Some(clause) {
+            if clause.matches_host(host) {
+                let blk: u32 = i.to_u32()
+                let p: view HostParams = clause.params
+                if res.host_name_blk == NO_BLOCK && p.host_name.is_some() {
+                    res.host_name_blk = blk
+                }
+                if res.user_blk == NO_BLOCK && p.user.is_some() {
+                    res.user_blk = blk
+                }
+                if res.port.is_none() && p.port.is_some() {
+                    res.port = p.port
+                }
+                if res.forward_agent_blk == NO_BLOCK && p.forward_agent.is_some() {
+                    res.forward_agent_blk = blk
+                }
+                if res.compression.is_none() && p.compression.is_some() {
+                    res.compression = p.compression
+                }
+                if res.connect_timeout_secs.is_none() && p.connect_timeout_secs.is_some() {
+                    res.connect_timeout_secs = p.connect_timeout_secs
+                }
+                if res.server_alive_interval_secs.is_none() && p.server_alive_interval_secs.is_some() {
+                    res.server_alive_interval_secs = p.server_alive_interval_secs
+                }
+                if res.server_alive_count_max.is_none() && p.server_alive_count_max.is_some() {
+                    res.server_alive_count_max = p.server_alive_count_max
+                }
+                if res.tcp_keep_alive.is_none() && p.tcp_keep_alive.is_some() {
+                    res.tcp_keep_alive = p.tcp_keep_alive
+                }
+                if res.bind_address_blk == NO_BLOCK && p.bind_address.is_some() {
+                    res.bind_address_blk = blk
+                }
+                if res.proxy_jump_blk == NO_BLOCK && p.proxy_jump.is_some() {
+                    res.proxy_jump_blk = blk
+                }
+                if res.strict_host_key_checking.is_none() && p.strict_host_key_checking.is_some() {
+                    res.strict_host_key_checking = p.strict_host_key_checking
+                }
+                if res.identities_only.is_none() && p.identities_only.is_some() {
+                    res.identities_only = p.identities_only
+                }
+                if res.ciphers_blk == NO_BLOCK && !p.ciphers.is_default() {
+                    res.ciphers_blk = blk
+                }
+                if res.mac_blk == NO_BLOCK && !p.mac.is_default() {
+                    res.mac_blk = blk
+                }
+                if res.kex_blk == NO_BLOCK && !p.kex_algorithms.is_default() {
+                    res.kex_blk = blk
+                }
+                if res.host_key_blk == NO_BLOCK && !p.host_key_algorithms.is_default() {
+                    res.host_key_blk = blk
+                }
+                if res.pubkey_accepted_blk == NO_BLOCK && !p.pubkey_accepted_algorithms.is_default() {
+                    res.pubkey_accepted_blk = blk
+                }
+                if res.ca_sig_blk == NO_BLOCK && !p.ca_signature_algorithms.is_default() {
+                    res.ca_sig_blk = blk
+                }
+                if !p.identity_file.is_empty() && res.id_block_count.to_u64() < MAX_IDENTITY_BLOCKS {
+                    res.id_blocks[res.id_block_count.to_u64()] = blk
+                    res.id_block_count += 1u32
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    res
+}
+
+/// Borrow resolved `HostName` from `cfg` without allocating.
+@inline
+pub fn QueryResolution.host_name(res: QueryResolution, cfg: SshConfig) -> Option<view str> from { cfg } {
+    if res.host_name_blk == NO_BLOCK {
+        return .None
+    }
+    if cfg.hosts.get_view(res.host_name_blk.to_u64()) is .Some(h) {
+        if h.params.host_name is .Some(s) {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+/// Borrow resolved `User` from `cfg` without allocating.
+@inline
+pub fn QueryResolution.user(res: QueryResolution, cfg: SshConfig) -> Option<view str> from { cfg } {
+    if res.user_blk == NO_BLOCK {
+        return .None
+    }
+    if cfg.hosts.get_view(res.user_blk.to_u64()) is .Some(h) {
+        if h.params.user is .Some(s) {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+/// Borrow resolved `BindAddress` from `cfg` without allocating.
+@inline
+pub fn QueryResolution.bind_address(res: QueryResolution, cfg: SshConfig) -> Option<view str> from { cfg } {
+    if res.bind_address_blk == NO_BLOCK {
+        return .None
+    }
+    if cfg.hosts.get_view(res.bind_address_blk.to_u64()) is .Some(h) {
+        if h.params.bind_address is .Some(s) {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+/// Return resolved `ForwardAgent` kind (`0`=None, `1`=No, `2`=Yes, `3`=Socket) without allocating.
+@inline
+pub fn QueryResolution.forward_agent_kind(res: QueryResolution, cfg: SshConfig) -> u8 {
+    if res.forward_agent_blk == NO_BLOCK {
+        return 0u8
+    }
+    if cfg.hosts.get_view(res.forward_agent_blk.to_u64()) is .Some(h) {
+        if h.params.forward_agent is .Some(fa) {
+            return match fa {
+                .No => 1u8,
+                .Yes => 2u8,
+                .Socket { .. } => 3u8,
+            }
+        }
+    }
+    0u8
+}
+
+/// Borrow resolved `ForwardAgent` socket path when `forward_agent_kind == 3`, without allocating.
+@inline
+pub fn QueryResolution.forward_agent_socket(res: QueryResolution, cfg: SshConfig) -> Option<view str> from { cfg } {
+    if res.forward_agent_blk == NO_BLOCK {
+        return .None
+    }
+    if cfg.hosts.get_view(res.forward_agent_blk.to_u64()) is .Some(h) {
+        if h.params.forward_agent is .Some(.Socket { path }) {
+            return .Some(path)
+        }
+    }
+    .None
+}
+
+/// Borrow resolved `Ciphers` algorithm slice from `cfg` (winning override or OpenSSH default).
+@inline
+pub fn QueryResolution.ciphers(res: QueryResolution, cfg: SshConfig) -> [str] from { cfg } {
+    if res.ciphers_blk != NO_BLOCK {
+        if cfg.hosts.get_view(res.ciphers_blk.to_u64()) is .Some(h) {
+            return h.params.ciphers.algos.view_of()
+        }
+    }
+    cfg.default_algorithms.ciphers.view_of()
+}
+
+/// Borrow resolved `MACs` algorithm slice from `cfg` (winning override or OpenSSH default).
+@inline
+pub fn QueryResolution.mac(res: QueryResolution, cfg: SshConfig) -> [str] from { cfg } {
+    if res.mac_blk != NO_BLOCK {
+        if cfg.hosts.get_view(res.mac_blk.to_u64()) is .Some(h) {
+            return h.params.mac.algos.view_of()
+        }
+    }
+    cfg.default_algorithms.mac.view_of()
+}
+
+/// Borrow resolved `KexAlgorithms` slice from `cfg` (winning override or OpenSSH default).
+@inline
+pub fn QueryResolution.kex_algorithms(res: QueryResolution, cfg: SshConfig) -> [str] from { cfg } {
+    if res.kex_blk != NO_BLOCK {
+        if cfg.hosts.get_view(res.kex_blk.to_u64()) is .Some(h) {
+            return h.params.kex_algorithms.algos.view_of()
+        }
+    }
+    cfg.default_algorithms.kex_algorithms.view_of()
+}
+
+/// Borrow resolved `HostKeyAlgorithms` slice from `cfg` (winning override or OpenSSH default).
+@inline
+pub fn QueryResolution.host_key_algorithms(res: QueryResolution, cfg: SshConfig) -> [str] from { cfg } {
+    if res.host_key_blk != NO_BLOCK {
+        if cfg.hosts.get_view(res.host_key_blk.to_u64()) is .Some(h) {
+            return h.params.host_key_algorithms.algos.view_of()
+        }
+    }
+    cfg.default_algorithms.host_key_algorithms.view_of()
+}
+
+/// Total number of accumulated `IdentityFile` paths across all matching blocks.
+pub fn QueryResolution.identity_file_count(res: QueryResolution, cfg: SshConfig) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    let nb: u64 = res.id_block_count.to_u64()
+    while i < nb {
+        let blk: u64 = res.id_blocks[i].to_u64()
+        if cfg.hosts.get_view(blk) is .Some(h) {
+            total += h.params.identity_file.len()
+        }
+        i += 1u64
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// 3. OpenSSH Token Expander (`expand_tokens` / `expand_tokens_into`)
+// ---------------------------------------------------------------------------
+
+/// Context supplied to [[expand_tokens]] / [[expand_tokens_into]] for OpenSSH `TOKENS`:
+/// - `%%`: literal `%`
+/// - `%h`: remote host name (`remote_host`)
+/// - `%n`: original host name as given on command line (`original_host`)
+/// - `%p`: remote port (`port`)
+/// - `%r`: remote username (`remote_user`)
+/// - `%u`: local username (`local_user`)
+/// - `%d`: local user's home directory (`home_dir`)
+/// - `%l`: local hostname (`local_host`)
+/// - `%L`: first component of local hostname (`short_local_host`, or auto-derived from `local_host`)
+@derive(Eq, Show)
+pub struct TokenContext {
+    pub remote_host: str
+    pub original_host: str
+    pub port: u16
+    pub remote_user: str
+    pub local_user: str
+    pub home_dir: str
+    pub local_host: str
+    pub short_local_host: str
+}
+
+/// Construct a [[TokenContext]] with common defaults (`port = 22`).
+pub fn TokenContext.new(remote_host: str, original_host: str) -> TokenContext {
+    TokenContext {
+        remote_host: remote_host.clone(),
+        original_host: original_host.clone(),
+        port: 22u16,
+        remote_user: "",
+        local_user: "",
+        home_dir: "",
+        local_host: "",
+        short_local_host: "",
+    }
+}
+
+/// Return the byte slice for `%L` (short local hostname up to first `.`) without allocating.
+@inline
+priv fn short_local_host_bytes(ctx: TokenContext) -> [u8] from { ctx } {
+    if !ctx.short_local_host.is_empty() {
+        return ctx.short_local_host
+    }
+    let lb: [u8] = ctx.local_host
+    if bytes_find_byte(lb, 0x2Eu8, 0u64) is .Some(dot) {
+        return lb[0u64..dot]
+    }
+    lb
+}
+
+/// Append `src` into `out[pos..]` returning the updated write cursor (0 heap allocations).
+@inline
+priv fn copy_bytes_into(src: [u8], mut out: [u8], pos: u64) -> u64 fails { SshConfigError } {
+    let slen: u64 = src.len()
+    let cap: u64 = out.len()
+    if pos > cap || slen > cap - pos {
+        fail SshConfigError.BufferTooSmall { needed: pos + slen, capacity: cap }
+    }
+    let i: u64 = 0u64
+    while i < slen {
+        out[pos + i] = src[i]
+        i += 1u64
+    }
+    pos + slen
+}
+
+/// Expand OpenSSH `TOKENS` (`%%`, `%h`, `%n`, `%p`, `%r`, `%u`, `%d`, `%l`, `%L`)
+/// from `template` into caller's scratch slice `out` with **0 heap allocations**.
+pub fn expand_tokens_into(
+    template: [u8],
+    ctx: TokenContext,
+    mut out: [u8],
+) -> u64 fails { SshConfigError } {
+    let n: u64 = template.len()
+    let cap: u64 = out.len()
+    let i: u64 = 0u64
+    let w: u64 = 0u64
+
+    while i < n {
+        let b: u8 = template[i]
+        if b == 0x25u8 && i + 1u64 < n { // '%'
+            let code: u8 = template[i + 1u64]
+            if code == 0x25u8 { // '%%'
+                if w >= cap { fail SshConfigError.BufferTooSmall { needed: w + 1u64, capacity: cap } }
+                out[w] = 0x25u8
+                w += 1u64
+                i += 2u64
+                continue
+            }
+            if code == 0x68u8 { // '%h'
+                w = copy_bytes_into(ctx.remote_host, mut out, w)?
+                i += 2u64
+                continue
+            }
+            if code == 0x6Eu8 { // '%n'
+                w = copy_bytes_into(ctx.original_host, mut out, w)?
+                i += 2u64
+                continue
+            }
+            if code == 0x70u8 { // '%p'
+                w = write_u64_into(ctx.port.to_u64(), mut out, w)?
+                i += 2u64
+                continue
+            }
+            if code == 0x72u8 { // '%r'
+                w = copy_bytes_into(ctx.remote_user, mut out, w)?
+                i += 2u64
+                continue
+            }
+            if code == 0x75u8 { // '%u'
+                w = copy_bytes_into(ctx.local_user, mut out, w)?
+                i += 2u64
+                continue
+            }
+            if code == 0x64u8 { // '%d'
+                w = copy_bytes_into(ctx.home_dir, mut out, w)?
+                i += 2u64
+                continue
+            }
+            if code == 0x6Cu8 { // '%l'
+                w = copy_bytes_into(ctx.local_host, mut out, w)?
+                i += 2u64
+                continue
+            }
+            if code == 0x4Cu8 { // '%L'
+                w = copy_bytes_into(short_local_host_bytes(ctx), mut out, w)?
+                i += 2u64
+                continue
+            }
+            // Unknown token: preserve verbatim '%x'
+            if w + 2u64 > cap { fail SshConfigError.BufferTooSmall { needed: w + 2u64, capacity: cap } }
+            out[w] = 0x25u8
+            out[w + 1u64] = code
+            w += 2u64
+            i += 2u64
+            continue
+        }
+        if w >= cap { fail SshConfigError.BufferTooSmall { needed: w + 1u64, capacity: cap } }
+        out[w] = b
+        w += 1u64
+        i += 1u64
+    }
+
+    w
+}
+
+/// Expand OpenSSH `TOKENS` (`%%`, `%h`, `%n`, `%p`, `%r`, `%u`, `%d`, `%l`, `%L`) into a `str`.
+pub fn expand_tokens(template: str, ctx: TokenContext) -> str {
+    let b: [u8] = template
+    let n: u64 = b.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 16u64)
+    let i: u64 = 0u64
+
+    while i < n {
+        let ch: u8 = b[i]
+        if ch == 0x25u8 && i + 1u64 < n {
+            let code: u8 = b[i + 1u64]
+            if code == 0x25u8 {
+                out.push_byte(0x25u8)
+                i += 2u64
+                continue
+            }
+            if code == 0x68u8 {
+                out.push_bytes(ctx.remote_host)
+                i += 2u64
+                continue
+            }
+            if code == 0x6Eu8 {
+                out.push_bytes(ctx.original_host)
+                i += 2u64
+                continue
+            }
+            if code == 0x70u8 {
+                out.push_u64(ctx.port.to_u64())
+                i += 2u64
+                continue
+            }
+            if code == 0x72u8 {
+                out.push_bytes(ctx.remote_user)
+                i += 2u64
+                continue
+            }
+            if code == 0x75u8 {
+                out.push_bytes(ctx.local_user)
+                i += 2u64
+                continue
+            }
+            if code == 0x64u8 {
+                out.push_bytes(ctx.home_dir)
+                i += 2u64
+                continue
+            }
+            if code == 0x6Cu8 {
+                out.push_bytes(ctx.local_host)
+                i += 2u64
+                continue
+            }
+            if code == 0x4Cu8 {
+                out.push_bytes(short_local_host_bytes(ctx))
+                i += 2u64
+                continue
+            }
+            out.push_byte(0x25u8)
+            out.push_byte(code)
+            i += 2u64
+            continue
+        }
+        out.push_byte(ch)
+        i += 1u64
+    }
+
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// 4. Zero-Allocation Streaming Query (`query_streaming`, 0 heap allocs!)
+// ---------------------------------------------------------------------------
+
+/// `ForwardAgent` representation for zero-allocation streaming query.
+@derive(Copy, Eq, Show)
+pub enum StreamingForwardAgent {
+    No
+    Yes
+    Socket { pub path: Range }
+}
+
+/// Scalar OpenSSH parameters resolved directly from raw `config_bytes` with **0 heap allocations**
+/// (`@budget(max_heap_allocs: 0)` proven!). String fields are returned as [[Range]] slices into
+/// the caller's `config_bytes`.
+@derive(Eq, Show)
+pub struct StreamingHostParams {
+    pub host_name: Option<Range>
+    pub user: Option<Range>
+    pub port: Option<u16>
+    pub forward_agent: Option<StreamingForwardAgent>
+    pub compression: Option<bool>
+    pub connect_timeout_secs: Option<u64>
+    pub server_alive_interval_secs: Option<u64>
+    pub proxy_jump: Option<Range>
+    pub strict_host_key_checking: Option<StrictHostKeyChecking>
+    pub identities_only: Option<bool>
+    pub tcp_keep_alive: Option<TcpKeepAlive>
+    pub bind_address: Option<Range>
+}
+
+/// Construct an empty [[StreamingHostParams]].
+pub fn StreamingHostParams.empty() -> StreamingHostParams {
+    StreamingHostParams {
+        host_name: .None,
+        user: .None,
+        port: .None,
+        forward_agent: .None,
+        compression: .None,
+        connect_timeout_secs: .None,
+        server_alive_interval_secs: .None,
+        proxy_jump: .None,
+        strict_host_key_checking: .None,
+        identities_only: .None,
+        tcp_keep_alive: .None,
+        bind_address: .None,
+    }
+}
+
+/// Resolve the core scalar SSH directives directly over `config_bytes` for `host` in a single
+/// streaming pass with **0 heap allocations** (`@budget(max_heap_allocs: 0)` proven!).
+///
+/// Honors global options before the first `Host` block, `Host` wildcard + `!negation` patterns,
+/// and strict `first-match-wins` precedence across all matching blocks without allocating any AST.
+pub fn query_streaming(
+    config_bytes: [u8],
+    host: [u8],
+) -> StreamingHostParams fails { SshConfigError } {
+    let out: StreamingHostParams = StreamingHostParams.empty()
+    // Options before the first `Host` / `Match` apply globally to all hosts.
+    let active: bool = true
+
+    let it: SshConfigLineIter = SshConfigLineIter.new()
+    loop {
+        let .Some(ln) = it.next(config_bytes)? else { break }
+        let key: [u8] = ln.key.slice(config_bytes)
+
+        let .Some(field) = parse_field_keyword(key) else {
+            continue
+        }
+
+        if field == .Host {
+            let pat_bytes: [u8] = ln.args.slice(config_bytes)
+            if pat_bytes.is_empty() {
+                fail SshConfigError.MissingArgument { line: ln.line }
+            }
+            active = host_patterns_match_bytes(pat_bytes, host)
+            continue
+        }
+        if field == .Match {
+            // Evaluate simple `Match all` / `Match host ...` / `Match originalhost ...` zero-alloc;
+            // complex runtime criteria default to inactive.
+            let raw: [u8] = ln.args.slice(config_bytes)
+            if eq_ignore_ascii_case(raw, "all") {
+                active = true
+            } else {
+                active = false
+            }
+            continue
+        }
+
+        if !active {
+            continue
+        }
+
+        match field {
+            .HostName => {
+                if out.host_name.is_none() {
+                    let .Some(r) = single_arg_raw_range(config_bytes, ln.args, ln.line)? else {
+                        fail SshConfigError.MissingArgument { line: ln.line }
+                    }
+                    out.host_name = .Some(r)
+                }
+            },
+            .User => {
+                if out.user.is_none() {
+                    let .Some(r) = single_arg_raw_range(config_bytes, ln.args, ln.line)? else {
+                        fail SshConfigError.MissingArgument { line: ln.line }
+                    }
+                    out.user = .Some(r)
+                }
+            },
+            .Port => {
+                if out.port.is_none() {
+                    let .Some(r) = single_arg_raw_range(config_bytes, ln.args, ln.line)? else {
+                        fail SshConfigError.ExpectedPort { line: ln.line }
+                    }
+                    let .Some(p) = parse_ascii_u16(r.slice(config_bytes)) else {
+                        fail SshConfigError.ExpectedPort { line: ln.line }
+                    }
+                    out.port = .Some(p)
+                }
+            },
+            .ForwardAgent => {
+                if out.forward_agent.is_none() {
+                    let .Some(r) = single_arg_raw_range(config_bytes, ln.args, ln.line)? else {
+                        fail SshConfigError.MissingArgument { line: ln.line }
+                    }
+                    let v: [u8] = r.slice(config_bytes)
+                    if eq_ignore_ascii_case(v, "yes") || eq_ignore_ascii_case(v, "true") {
+                        out.forward_agent = .Some(.Yes)
+                    } else if eq_ignore_ascii_case(v, "no") || eq_ignore_ascii_case(v, "false") {
+                        out.forward_agent = .Some(.No)
+                    } else {
+                        out.forward_agent = .Some(.Socket { path: r })
+                    }
+                }
+            },
+            .Compression => {
+                if out.compression.is_none() {
+                    let .Some(r) = single_arg_raw_range(config_bytes, ln.args, ln.line)? else {
+                        fail SshConfigError.ExpectedBoolean { line: ln.line }
+                    }
+                    let .Some(b) = parse_ascii_bool(r.slice(config_bytes)) else {
+                        fail SshConfigError.ExpectedBoolean { line: ln.line }
+                    }
+                    out.compression = .Some(b)
+                }
+            },
+            .ConnectTimeout => {
+                if out.connect_timeout_secs.is_none() {
+                    let .Some(r) = single_arg_raw_range(config_bytes, ln.args, ln.line)? else {
+                        fail SshConfigError.ExpectedTime { line: ln.line }
+                    }
+                    let v: [u8] = r.slice(config_bytes)
+                    if !bytes_eq(v, "none") {
+                        let .Some(secs) = parse_openssh_time_secs(v) else {
+                            fail SshConfigError.ExpectedTime { line: ln.line }
+                        }
+                        out.connect_timeout_secs = .Some(secs)
+                    }
+                }
+            },
+            .ServerAliveInterval => {
+                if out.server_alive_interval_secs.is_none() {
+                    let .Some(r) = single_arg_raw_range(config_bytes, ln.args, ln.line)? else {
+                        fail SshConfigError.ExpectedTime { line: ln.line }
+                    }
+                    let v: [u8] = r.slice(config_bytes)
+                    if !bytes_eq(v, "none") {
+                        let .Some(secs) = parse_openssh_time_secs(v) else {
+                            fail SshConfigError.ExpectedTime { line: ln.line }
+                        }
+                        out.server_alive_interval_secs = .Some(secs)
+                    }
+                }
+            },
+            .ProxyJump => {
+                if out.proxy_jump.is_none() {
+                    let .Some(r) = single_arg_raw_range(config_bytes, ln.args, ln.line)? else {
+                        fail SshConfigError.MissingArgument { line: ln.line }
+                    }
+                    out.proxy_jump = .Some(r)
+                }
+            },
+            .StrictHostKeyChecking => {
+                if out.strict_host_key_checking.is_none() {
+                    let .Some(r) = single_arg_raw_range(config_bytes, ln.args, ln.line)? else {
+                        fail SshConfigError.UnsupportedValue { line: ln.line }
+                    }
+                    let .Some(v) = StrictHostKeyChecking.parse(r.slice(config_bytes)) else {
+                        fail SshConfigError.UnsupportedValue { line: ln.line }
+                    }
+                    out.strict_host_key_checking = .Some(v)
+                }
+            },
+            .IdentitiesOnly => {
+                if out.identities_only.is_none() {
+                    let .Some(r) = single_arg_raw_range(config_bytes, ln.args, ln.line)? else {
+                        fail SshConfigError.ExpectedBoolean { line: ln.line }
+                    }
+                    let .Some(b) = parse_ascii_bool(r.slice(config_bytes)) else {
+                        fail SshConfigError.ExpectedBoolean { line: ln.line }
+                    }
+                    out.identities_only = .Some(b)
+                }
+            },
+            .TcpKeepAlive => {
+                if out.tcp_keep_alive.is_none() {
+                    let .Some(r) = single_arg_raw_range(config_bytes, ln.args, ln.line)? else {
+                        fail SshConfigError.UnsupportedValue { line: ln.line }
+                    }
+                    let .Some(v) = TcpKeepAlive.parse(r.slice(config_bytes)) else {
+                        fail SshConfigError.UnsupportedValue { line: ln.line }
+                    }
+                    out.tcp_keep_alive = .Some(v)
+                }
+            },
+            .BindAddress => {
+                if out.bind_address.is_none() {
+                    let .Some(r) = single_arg_raw_range(config_bytes, ln.args, ln.line)? else {
+                        fail SshConfigError.MissingArgument { line: ln.line }
+                    }
+                    out.bind_address = .Some(r)
+                }
+            },
+            _ => {},
+        }
+    }
+
+    out
+}

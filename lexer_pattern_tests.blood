@@ -1,0 +1,175 @@
+/// Unit tests for `lexer.blood` (zero-alloc directive scanner & quote tokenizer)
+/// and `pattern.blood` (OpenSSH `Host` / `Match` wildcard + negation matcher).
+namespace ssh_config
+
+test "lexer_basic_separators_and_comments" {
+    let cfg: str = "# leading comment\n\n  # indented comment\nHost web-01  web-02\n    HostName=10.0.1.10\n    User = deploy # inline comment\n    Port\t2222\n    IdentityFile \"/etc/ssh/my key #1.pem\" # trailing\n"
+    let it: SshConfigLineIter = SshConfigLineIter.new()
+
+    let .Some(l1) = it.next(cfg)? else { assert false }
+    assert bytes_eq(l1.key.slice(cfg), "Host")
+    assert bytes_eq(l1.args.slice(cfg), "web-01  web-02")
+    assert l1.line == 4u64
+
+    let .Some(l2) = it.next(cfg)? else { assert false }
+    assert bytes_eq(l2.key.slice(cfg), "HostName")
+    assert bytes_eq(l2.args.slice(cfg), "10.0.1.10")
+    assert l2.line == 5u64
+
+    let .Some(l3) = it.next(cfg)? else { assert false }
+    assert bytes_eq(l3.key.slice(cfg), "User")
+    assert bytes_eq(l3.args.slice(cfg), "deploy")
+    assert l3.line == 6u64
+
+    let .Some(l4) = it.next(cfg)? else { assert false }
+    assert bytes_eq(l4.key.slice(cfg), "Port")
+    assert bytes_eq(l4.args.slice(cfg), "2222")
+    assert l4.line == 7u64
+
+    let .Some(l5) = it.next(cfg)? else { assert false }
+    assert bytes_eq(l5.key.slice(cfg), "IdentityFile")
+    assert bytes_eq(l5.args.slice(cfg), "\"/etc/ssh/my key #1.pem\"")
+    assert l5.line == 8u64
+
+    let end_ev: Option<SshConfigLine> = it.next(cfg)?
+    assert end_ev.is_none()
+}
+
+test "lexer_bom_and_crlf_handling" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_byte(0xEFu8)
+    buf.push_byte(0xBBu8)
+    buf.push_byte(0xBFu8)
+    buf.push_str("Host alpha\r\n  Port = 2200\r\n  User alice")
+    let data: [u8] = buf.view_of()
+
+    let it: SshConfigLineIter = SshConfigLineIter.new()
+    let .Some(l1) = it.next(data)? else { assert false }
+    assert bytes_eq(l1.key.slice(data), "Host")
+    assert bytes_eq(l1.args.slice(data), "alpha")
+    assert l1.line == 1u64
+
+    let .Some(l2) = it.next(data)? else { assert false }
+    assert bytes_eq(l2.key.slice(data), "Port")
+    assert bytes_eq(l2.args.slice(data), "2200")
+    assert l2.line == 2u64
+
+    let .Some(l3) = it.next(data)? else { assert false }
+    assert bytes_eq(l3.key.slice(data), "User")
+    assert bytes_eq(l3.args.slice(data), "alice")
+    assert l3.line == 3u64
+}
+
+test "lexer_arg_iter_quotes_escapes_and_rollback" {
+    let line_data: str = "first \"hello \\\"world\\\" \\\\path\" 'plain' last"
+    let it: ArgIter = ArgIter.of_slice(line_data, 1u64)
+    let out: [u8; 64] = [0u8; 64]
+
+    let .Some(n1) = it.next_into(line_data, mut out)? else { assert false }
+    assert bytes_eq(out[0u64..n1], "first")
+
+    // Test retry-safe rollback on too-small buffer
+    let tiny: [u8; 4] = [0u8; 4]
+    let small_res: Result<Option<u64>, SshConfigError> = try it.next_into(line_data, mut tiny)
+    assert small_res is .Err(.BufferTooSmall { .. })
+
+    // Retry with adequate buffer succeeds from restored cursor
+    let .Some(n2) = it.next_into(line_data, mut out)? else { assert false }
+    assert bytes_eq(out[0u64..n2], "hello \"world\" \\path")
+
+    let .Some(n3) = it.next_into(line_data, mut out)? else { assert false }
+    assert bytes_eq(out[0u64..n3], "'plain'")
+
+    let .Some(n4) = it.next_into(line_data, mut out)? else { assert false }
+    assert bytes_eq(out[0u64..n4], "last")
+
+    let done: Option<u64> = it.next_into(line_data, mut out)?
+    assert done.is_none()
+}
+
+test "lexer_rejects_missing_arg_and_unclosed_quote" {
+    let it1: SshConfigLineIter = SshConfigLineIter.new()
+    let r1: Result<Option<SshConfigLine>, SshConfigError> = try it1.next("HostOnlyNoArgs\n")
+    assert r1 is .Err(.MissingArgument { line: 1u64 })
+
+    let arg_it: ArgIter = ArgIter.of_slice("\"unterminated string", 5u64)
+    let r2: Result<Option<Range>, SshConfigError> = try arg_it.next_raw("\"unterminated string")
+    assert r2 is .Err(.InvalidQuotes { line: 5u64, .. })
+}
+
+test "pattern_wildcards_star_and_question" {
+    // Universal catch-all
+    assert pattern_matches("*", "")
+    assert pattern_matches("*", "any-host.example.com")
+    assert pattern_matches("***", "anything")
+
+    // Exact match
+    assert pattern_matches("exact-host", "exact-host")
+    assert !pattern_matches("exact-host", "exact-host-extra")
+    assert !pattern_matches("exact-host", "pre-exact-host")
+
+    // Prefix / suffix / middle wildcards
+    assert pattern_matches("*-server", "prod-server")
+    assert !pattern_matches("*-server", "server-prod")
+    assert pattern_matches("server-*", "server-prod")
+    assert pattern_matches("192.168.*.*", "192.168.2.30")
+    assert !pattern_matches("192.168.*.*", "172.26.104.4")
+
+    // Single-character '?'
+    assert pattern_matches("server?", "server1")
+    assert pattern_matches("server?", "serverA")
+    assert !pattern_matches("server?", "server12")
+    assert !pattern_matches("server?", "server")
+    assert pattern_matches("db-??.us-east-*", "db-01.us-east-1a")
+    assert !pattern_matches("db-??.us-east-*", "db-1.us-east-1a")
+
+    // UTF-8 single-char vs byte matching
+    assert pattern_matches("?", "é")
+    assert !pattern_matches_bytes("?", "é", false)
+    assert pattern_matches_bytes("??", "é", false)
+}
+
+test "pattern_negation_and_multi_pattern_host_lists" {
+    let pats: str = "*.prod.internal !bastion.prod.internal"
+    assert host_patterns_match_bytes(pats, "api-01.prod.internal")
+    assert host_patterns_match_bytes(pats, "db-02.prod.internal")
+    assert !host_patterns_match_bytes(pats, "bastion.prod.internal")
+    assert !host_patterns_match_bytes(pats, "api-01.staging.internal")
+
+    // Negation BEFORE positive pattern still rejects
+    assert !host_patterns_match_bytes("!bastion.prod.internal *.prod.internal", "bastion.prod.internal")
+    assert host_patterns_match_bytes("!bastion.prod.internal *.prod.internal", "app.prod.internal")
+
+    // Only negated patterns NEVER match any host (OpenSSH ssh_config(5))
+    assert !host_patterns_match_bytes("!secret.example.com", "secret.example.com")
+    assert !host_patterns_match_bytes("!secret.example.com", "public.example.com")
+
+    // Comma-separated pattern lists & case-insensitivity (OpenSSH match_pattern_list)
+    assert match_pattern_list("www.example.com", "*.example.com,!secret.example.com", false)
+    assert !match_pattern_list("secret.example.com", "*.example.com,!secret.example.com", false)
+    assert !match_pattern_list("anything", "!secret.example.com", false)
+    assert match_pattern_list("web1.example.com", "WEB1.Example.COM", true)
+    assert !match_pattern_list("web1.example.com", "WEB1.Example.COM", false)
+
+    // Comma-separated host_patterns_match_bytes
+    assert host_patterns_match_bytes("app-*,db-*,!db-00", "db-01")
+    assert !host_patterns_match_bytes("app-*,db-*,!db-00", "db-00")
+}
+
+test "pattern_openssh_1022_byte_subpattern_limit_and_anti_backtracking" {
+    // OpenSSH 1022-byte subpattern cap in match_pattern_list
+    let ok_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1030u64)
+    ok_buf.push_str("web,!")
+    for _ in 0u64..1022u64 {
+        ok_buf.push_byte(0x61u8)
+    }
+    assert match_pattern_list("web", ok_buf.view_of(), false)
+
+    ok_buf.push_byte(0x61u8) // now 1023 bytes
+    assert !match_pattern_list("web", ok_buf.view_of(), false)
+
+    // Pathological repeated '*' pattern finishes linearly with zero blowup
+    let evil_pat: str = "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b"
+    let evil_txt: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac"
+    assert !pattern_matches(evil_pat, evil_txt)
+}

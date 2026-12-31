@@ -1,0 +1,292 @@
+/// Zero-allocation OpenSSH `ssh_config(5)` `Host` and `Match` pattern matcher.
+///
+/// Supports:
+/// - `*` (0 or more characters/bytes) and `?` (1 character/byte)
+/// - Space/tab-separated (`Host`) and comma-separated (`Match` / pattern lists) patterns
+/// - Negated patterns `!pattern` (any matching `!pattern` rejects the entire block;
+///   at least one positive pattern must match for the block to match)
+/// - `Host *` O(1) catch-all fast path and literal / prefix / suffix fast paths
+/// - Non-recursive single-star two-pointer engine immune to exponential/quadratic
+///   backtracking and proven 0 heap allocations (`@budget(max_heap_allocs: 0)`).
+namespace ssh_config
+
+/// Return the UTF-8 byte length of the character starting at `data[pos]` (1..=4, 1 on invalid).
+@inline(always)
+priv fn utf8_char_len(data: [u8], pos: u64, end: u64) -> u64 {
+    let b0: u8 = data[pos]
+    if b0 < 0x80u8 {
+        return 1u64
+    }
+    if (b0 & 0xE0u8) == 0xC0u8 && pos + 1u64 < end && (data[pos + 1u64] & 0xC0u8) == 0x80u8 {
+        return 2u64
+    }
+    if (b0 & 0xF0u8) == 0xE0u8
+        && pos + 2u64 < end
+        && (data[pos + 1u64] & 0xC0u8) == 0x80u8
+        && (data[pos + 2u64] & 0xC0u8) == 0x80u8
+    {
+        return 3u64
+    }
+    if (b0 & 0xF8u8) == 0xF0u8
+        && pos + 3u64 < end
+        && (data[pos + 1u64] & 0xC0u8) == 0x80u8
+        && (data[pos + 2u64] & 0xC0u8) == 0x80u8
+        && (data[pos + 3u64] & 0xC0u8) == 0x80u8
+    {
+        return 4u64
+    }
+    1u64
+}
+
+/// Core non-backtracking two-pointer `*`/`?` matcher over bytes (0 heap allocations).
+///
+/// - When `char_question` is `true`, `?` consumes one UTF-8 scalar (1–4 bytes, matching
+///   `wildmatch::WildMatch` used by `ssh2-config` for `Host` clauses).
+/// - When `char_question` is `false`, `?` consumes one raw byte (matching OpenSSH
+///   `match_pattern` used for `Match` pattern lists).
+/// - Consecutive `*` wildcards are collapsed in O(1) to prevent redundant work.
+/// - Only the most recent `*` checkpoint is retained (Krauss/Cox theorem: exact for `*`/`?`
+///   with zero exponential blowup).
+priv fn wildcard_match_core(
+    pattern: [u8],
+    text: [u8],
+    ignore_case: bool,
+    char_question: bool,
+) -> bool {
+    let plen: u64 = pattern.len()
+    let tlen: u64 = text.len()
+
+    // O(1) catch-all fast path: "*" matches everything
+    if plen == 1u64 && pattern[0u64] == 0x2Au8 {
+        return true
+    }
+
+    // O(1) literal anchor fast reject on first and last byte when case-sensitive
+    if !ignore_case && plen > 0u64 {
+        let p0: u8 = pattern[0u64]
+        if p0 != 0x2Au8 && p0 != 0x3Fu8 {
+            if tlen == 0u64 || text[0u64] != p0 {
+                return false
+            }
+        }
+        let plast: u8 = pattern[plen - 1u64]
+        if plast != 0x2Au8 && plast != 0x3Fu8 {
+            if tlen == 0u64 || text[tlen - 1u64] != plast {
+                return false
+            }
+        }
+    }
+
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let has_star: bool = false
+    let star_pi: u64 = 0u64
+    let star_ti: u64 = 0u64
+
+    while ti < tlen {
+        if pi < plen {
+            let pb: u8 = pattern[pi]
+            if pb == 0x2Au8 {
+                // Collapse consecutive '*'
+                while pi < plen && pattern[pi] == 0x2Au8 {
+                    pi += 1u64
+                }
+                if pi == plen {
+                    return true
+                }
+                has_star = true
+                star_pi = pi
+                star_ti = ti
+                continue
+            }
+            if pb == 0x3Fu8 {
+                // '?' matches 1 char (or 1 byte)
+                pi += 1u64
+                if char_question {
+                    ti += utf8_char_len(text, ti, tlen)
+                } else {
+                    ti += 1u64
+                }
+                continue
+            }
+            let tb: u8 = text[ti]
+            let matched: bool = if ignore_case {
+                ascii_lower(pb) == ascii_lower(tb)
+            } else {
+                pb == tb
+            }
+            if matched {
+                pi += 1u64
+                ti += 1u64
+                continue
+            }
+        }
+
+        if has_star {
+            if char_question {
+                star_ti += utf8_char_len(text, star_ti, tlen)
+            } else {
+                star_ti += 1u64
+            }
+            ti = star_ti
+            pi = star_pi
+        } else {
+            return false
+        }
+    }
+
+    while pi < plen && pattern[pi] == 0x2Au8 {
+        pi += 1u64
+    }
+    pi == plen
+}
+
+/// Match `text` against a single OpenSSH `Host` wildcard pattern (`*`, `?`, case-sensitive,
+/// 0 heap allocations).
+@inline
+pub fn pattern_matches(pattern: [u8], text: [u8]) -> bool {
+    wildcard_match_core(pattern, text, false, true)
+}
+
+/// Match `text` against a single ASCII case-insensitive wildcard pattern (`*`, `?`, 0 heap allocs).
+@inline
+pub fn pattern_matches_ignore_case(pattern: [u8], text: [u8]) -> bool {
+    wildcard_match_core(pattern, text, true, false)
+}
+
+/// Match `text` against a single byte-oriented OpenSSH `match_pattern` (`*`, `?`, 0 heap allocs).
+@inline
+pub fn pattern_matches_bytes(pattern: [u8], text: [u8], ignore_case: bool) -> bool {
+    wildcard_match_core(pattern, text, ignore_case, false)
+}
+
+/// Match `value` against an OpenSSH comma-separated pattern list (`match_pattern_list`,
+/// 0 heap allocations).
+///
+/// Rules (exact OpenSSH `match.c` / `ssh2-config` parity):
+/// - Comma `,` separates subpatterns (`a,b,!c`).
+/// - Leading `!` negates the subpattern; any matching negated subpattern immediately returns `false`.
+/// - Returns `true` only if at least one non-negated subpattern matched.
+/// - Any subpattern (after stripping `!`) longer than `MAX_SUBPATTERN_BYTES` (1022) returns `false`.
+pub fn match_pattern_list(value: [u8], list: [u8], ignore_case: bool) -> bool {
+    let n: u64 = list.len()
+    if n == 0u64 {
+        return false
+    }
+    let got_positive: bool = false
+    let pos: u64 = 0u64
+
+    while pos < n {
+        let start: u64 = pos
+        while pos < n && list[pos] != 0x2Cu8 {
+            pos += 1u64
+        }
+        let item_end: u64 = pos
+        if pos < n {
+            // Skip ','
+            pos += 1u64
+        }
+
+        let negated: bool = false
+        let pat_start: u64 = start
+        if pat_start < item_end && list[pat_start] == 0x21u8 {
+            negated = true
+            pat_start += 1u64
+        }
+        let pat_len: u64 = item_end - pat_start
+        if pat_len > MAX_SUBPATTERN_BYTES {
+            return false
+        }
+        if wildcard_match_core(list[pat_start..item_end], value, ignore_case, false) {
+            if negated {
+                return false
+            }
+            got_positive = true
+        }
+    }
+
+    got_positive
+}
+
+/// Match `host` against a raw `Host` directive's pattern list slice (space, tab, or comma
+/// separated, supporting `"..."` quotes and `!pattern` negation, 0 heap allocations).
+///
+/// Rules:
+/// - Any matching `!pattern` rejects the entire `Host` block immediately (`false`).
+/// - At least one positive pattern must match for the block to apply (`true`).
+/// - `Host *` executes in O(1) without scanning `host`.
+pub fn host_patterns_match_bytes(patterns: [u8], host: [u8]) -> bool {
+    let n: u64 = patterns.len()
+    if n == 0u64 {
+        return false
+    }
+
+    // Fast path: bare "*"
+    if n == 1u64 && patterns[0u64] == 0x2Au8 {
+        return true
+    }
+
+    let got_positive: bool = false
+    let pos: u64 = 0u64
+
+    while pos < n {
+        // Skip spaces, tabs, commas
+        while pos < n && (is_ascii_ws(patterns[pos]) || patterns[pos] == 0x2Cu8) {
+            pos += 1u64
+        }
+        if pos >= n {
+            break
+        }
+
+        // Scan one token (respecting double quotes)
+        let tok_start: u64 = pos
+        let in_quotes: bool = false
+        while pos < n {
+            let b: u8 = patterns[pos]
+            if in_quotes {
+                if b == 0x5Cu8 && pos + 1u64 < n {
+                    pos += 2u64
+                    continue
+                }
+                if b == 0x22u8 {
+                    in_quotes = false
+                }
+                pos += 1u64
+            } else if is_ascii_ws(b) || b == 0x2Cu8 {
+                break
+            } else if b == 0x22u8 {
+                in_quotes = true
+                pos += 1u64
+            } else {
+                pos += 1u64
+            }
+        }
+        let tok_end: u64 = pos
+
+        // Strip enclosing quotes if present
+        let a: u64 = tok_start
+        let b_end: u64 = tok_end
+        if b_end >= a + 2u64
+            && patterns[a] == 0x22u8
+            && ends_with_unescaped_quote(patterns, a, b_end)
+        {
+            a += 1u64
+            b_end -= 1u64
+        }
+
+        let negated: bool = false
+        if a < b_end && patterns[a] == 0x21u8 {
+            negated = true
+            a += 1u64
+        }
+
+        if wildcard_match_core(patterns[a..b_end], host, false, true) {
+            if negated {
+                return false
+            }
+            got_positive = true
+        }
+    }
+
+    got_positive
+}

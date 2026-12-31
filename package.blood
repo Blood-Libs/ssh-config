@@ -1,0 +1,11 @@
+/// Pure Blood zero-allocation OpenSSH `ssh_config(5)` parser, wildcard pattern
+/// matcher, first-match-wins query engine, token expander, and canonical writer
+/// over `[u8]` and `str`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "ssh_config"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

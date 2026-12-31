@@ -1,0 +1,293 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `SshConfigLineIter`,
+/// `pattern_matches`, `host_patterns_match_bytes`, `query_streaming`, `expand_tokens_into`,
+/// and `SshConfig.resolve`, plus `std.Tape` property round-trip tests and arbitrary-byte
+/// zero-trap fuzzing.
+namespace ssh_config
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_lexer_and_args(cfg: [u8]) -> u64 fails { SshConfigError } {
+    let it: SshConfigLineIter = SshConfigLineIter.new()
+    let scratch: [u8; 256] = [0u8; 256]
+    let acc: u64 = 0u64
+    loop {
+        let .Some(ln) = it.next(cfg)? else { break }
+        acc = (acc * 31u64) ^ ln.key.len() ^ ln.args.len() ^ ln.line
+        let ait: ArgIter = ArgIter.new(ln.args, ln.line)
+        loop {
+            let .Some(alen) = ait.next_into(cfg, mut scratch)? else { break }
+            acc = (acc * 17u64) ^ alen
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_pattern_suite() -> u64 {
+    let hits: u64 = 0u64
+    if pattern_matches("*", "any-host.internal") { hits += 1u64 }
+    if pattern_matches("*.prod.internal", "api-01.prod.internal") { hits += 2u64 }
+    if pattern_matches("db-??.us-east-*", "db-07.us-east-1c") { hits += 4u64 }
+    if host_patterns_match_bytes("*.prod.internal !bastion.prod.internal", "web-02.prod.internal") { hits += 8u64 }
+    if !host_patterns_match_bytes("*.prod.internal !bastion.prod.internal", "bastion.prod.internal") { hits += 16u64 }
+    if !host_patterns_match_bytes("!only-negated.internal", "other.internal") { hits += 32u64 }
+    if match_pattern_list("WEB.EXAMPLE.COM", "*.example.com,!bad.example.com", true) { hits += 64u64 }
+    if !pattern_matches("*a*a*a*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac") { hits += 128u64 }
+    hits
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_streaming_query_check(cfg: [u8], host: [u8]) -> u64 fails { SshConfigError } {
+    let p: StreamingHostParams = query_streaming(cfg, host)?
+    let score: u64 = 0u64
+    if p.host_name is .Some(r) && bytes_eq(r.slice(cfg), "10.42.7.11") { score += 1u64 }
+    if p.user is .Some(r) && bytes_eq(r.slice(cfg), "prod-ops") { score += 2u64 }
+    if p.port == .Some(2222u16) { score += 4u64 }
+    if p.forward_agent == .Some(.Yes) { score += 8u64 }
+    if p.compression == .Some(true) { score += 16u64 }
+    if p.connect_timeout_secs == .Some(15u64) { score += 32u64 }
+    if p.server_alive_interval_secs == .Some(30u64) { score += 64u64 }
+    if p.proxy_jump is .Some(r) && bytes_eq(r.slice(cfg), "bastion.prod.internal") { score += 128u64 }
+    if p.strict_host_key_checking == .Some(.AcceptNew) { score += 256u64 }
+    if p.identities_only == .Some(true) { score += 512u64 }
+    if p.tcp_keep_alive == .Some(.Yes) { score += 1024u64 }
+    if p.bind_address is .Some(r) && bytes_eq(r.slice(cfg), "10.42.0.1") { score += 2048u64 }
+    score
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_resolve_on_parsed(cfg: SshConfig, host: [u8]) -> u64 {
+    let res: QueryResolution = cfg.resolve(host)
+    let acc: u64 = 0u64
+    if res.host_name(cfg) is .Some(s) { acc += s.len() }
+    if res.user(cfg) is .Some(s) { acc += s.len() * 10u64 }
+    if res.port is .Some(p) { acc += p.to_u64() }
+    acc += res.ciphers(cfg).len()
+    acc += res.mac(cfg).len()
+    acc += res.kex_algorithms(cfg).len()
+    acc += res.host_key_algorithms(cfg).len()
+    acc += res.identity_file_count(cfg)
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_expand_tokens_check(tmpl: [u8], ctx: TokenContext) -> u64 fails { SshConfigError } {
+    let out: [u8; 256] = [0u8; 256]
+    expand_tokens_into(tmpl, ctx, mut out)?
+}
+
+test "budget_zero_alloc_line_iter_and_arg_iter" {
+    let cfg: str = "# header\nCompression yes\nHost *.prod !bastion.prod\n  HostName = 10.42.7.11\n  User \"prod-ops\"\n  Port=2222 # ssh\n"
+    let acc: u64 = zero_alloc_lexer_and_args(cfg)?
+    assert acc != 0u64
+}
+
+test "budget_zero_alloc_pattern_matcher" {
+    assert zero_alloc_pattern_suite() == 255u64
+}
+
+test "budget_zero_alloc_query_streaming" {
+    let cfg: str = """
+# global
+Compression yes
+TCPKeepAlive yes
+
+Host db-0?.prod.internal
+    HostName 10.42.7.11
+    BindAddress 10.42.0.1
+
+Host *.prod.internal !bastion.prod.internal
+    User prod-ops
+    Port 2222
+    ForwardAgent yes
+    ConnectTimeout 15
+    ServerAliveInterval 30
+    ProxyJump bastion.prod.internal
+    StrictHostKeyChecking accept-new
+    IdentitiesOnly yes
+
+Host *
+    User fallback
+    Port 22
+    Compression no
+"""
+    assert zero_alloc_streaming_query_check(cfg, "db-07.prod.internal")? == 4095u64
+
+    // Verify exact parity with full AST query
+    let ast: SshConfig = parse(cfg)?
+    let full: HostParams = ast.query("db-07.prod.internal")
+    let st: StreamingHostParams = query_streaming(cfg, "db-07.prod.internal")?
+    assert full.port == st.port
+    assert full.compression == st.compression
+    assert full.connect_timeout_secs == st.connect_timeout_secs
+    assert full.server_alive_interval_secs == st.server_alive_interval_secs
+    assert full.strict_host_key_checking == st.strict_host_key_checking
+    assert full.identities_only == st.identities_only
+    assert full.tcp_keep_alive == st.tcp_keep_alive
+}
+
+test "budget_zero_alloc_resolve_and_expand_tokens" {
+    let cfg: SshConfig = parse("Host *.prod\n  HostName 10.1.2.3\n  User ops\n  Port 2222\n  IdentityFile /opt/k1\n  Ciphers +aes256-cbc\nHost *\n  IdentityFile /opt/k2\n")?
+    let acc: u64 = zero_alloc_resolve_on_parsed(cfg, "web.prod")
+    assert acc > 2222u64
+
+    let ctx: TokenContext = TokenContext {
+        remote_host: "10.1.2.3",
+        original_host: "web.prod",
+        port: 2222u16,
+        remote_user: "ops",
+        local_user: "leo",
+        home_dir: "/home/leo",
+        local_host: "dev.local",
+        short_local_host: "",
+    }
+    let written: u64 = zero_alloc_expand_tokens_check("%d/%r@%h:%p-%n-%u-%L-%l-%%", ctx)?
+    assert written > 30u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property Round-Trip Tests & Zero-Trap Fuzzing
+// ---------------------------------------------------------------------------
+
+priv fn pick_host_pattern(mut t: std.Tape) -> str {
+    let pats: [str; 8] = [
+        "*.prod.internal",
+        "db-??.us-east-*",
+        "app-*.staging.local",
+        "web-0?",
+        "10.42.*.*",
+        "bastion.prod.internal",
+        "cache-*",
+        "*",
+    ]
+    pats[t.pick(8u64)].clone()
+}
+
+priv fn pick_query_host(mut t: std.Tape) -> str {
+    let hosts: [str; 10] = [
+        "api-01.prod.internal",
+        "bastion.prod.internal",
+        "db-01.us-east-1a",
+        "db-99.us-east-2b",
+        "app-pay.staging.local",
+        "web-01",
+        "10.42.1.5",
+        "cache-redis",
+        "edge.eu-west.net",
+        "localhost",
+    ]
+    hosts[t.pick(10u64)].clone()
+}
+
+test "prop_writer_parser_query_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let w: SshConfigWriter = SshConfigWriter.new()
+        if t.pick(2u64) == 1u64 {
+            w.compression(t.pick(2u64) == 1u64)
+        }
+        let nblocks: u64 = 1u64 + t.pick(4u64)
+        let b: u64 = 0u64
+        while b < nblocks {
+            let p1: str = pick_host_pattern(mut t)
+            if t.pick(3u64) == 0u64 {
+                w.host([p1, "!bastion.prod.internal"])
+            } else {
+                w.host_str(p1)
+            }
+            if t.pick(2u64) == 1u64 {
+                w.host_name("10.0.0.1")
+            }
+            if t.pick(2u64) == 1u64 {
+                let users: [str; 3] = ["deploy", "ops", "admin"]
+                w.user(users[t.pick(3u64)].clone())
+            }
+            if t.pick(2u64) == 1u64 {
+                w.port((2200u64 + t.pick(50u64)).to_u16())
+            }
+            if t.pick(2u64) == 1u64 {
+                w.connect_timeout(5u64 + t.pick(60u64))
+            }
+            if t.pick(2u64) == 1u64 {
+                w.identity_file("/opt/ssh/key_id")
+            }
+            if t.pick(3u64) == 0u64 {
+                let shks: [StrictHostKeyChecking; 4] = [.Yes, .No, .Ask, .AcceptNew]
+                w.strict_host_key_checking(shks[t.pick(4u64)])
+            }
+            b += 1u64
+        }
+
+        let text: str = w.finish()
+        let c1: SshConfig = parse(text)?
+        let canon: str = write_config(c1)
+        let c2: SshConfig = parse(canon)?
+
+        let qh: str = pick_query_host(mut t)
+        let r1: HostParams = c1.query(qh)
+        let r2: HostParams = c2.query(qh)
+        assert r1 == r2
+
+        // Also check streaming query matches scalar fields of full query!
+        let st: StreamingHostParams = query_streaming(canon, qh)?
+        assert st.port == r2.port
+        assert st.compression == r2.compression
+        assert st.connect_timeout_secs == r2.connect_timeout_secs
+        assert st.strict_host_key_checking == r2.strict_host_key_checking
+    }
+}
+
+priv fn draw_fuzz_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let alphabet: [u8; 32] = [
+        0x48u8, 0x6Fu8, 0x73u8, 0x74u8, 0x20u8, 0x09u8, 0x0Au8, 0x0Du8,
+        0x23u8, 0x3Du8, 0x22u8, 0x5Cu8, 0x2Au8, 0x3Fu8, 0x21u8, 0x2Cu8,
+        0x2Bu8, 0x2Du8, 0x5Eu8, 0x25u8, 0x68u8, 0x70u8, 0x30u8, 0x32u8,
+        0x50u8, 0x72u8, 0x61u8, 0x62u8, 0x5Bu8, 0x5Du8, 0x3Au8, 0x2Fu8,
+    ]
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let byte: u8 = if t.pick(8u64) == 0u64 {
+            t.pick(256u64).to_u8()
+        } else {
+            alphabet[t.pick(32u64)]
+        }
+        out.push(byte)
+        i += 1u64
+    }
+    out
+}
+
+test "fuzz_zero_traps_arbitrary_bytes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let runs: u64 = 0u64
+    for _ in 0u64..20u64 {
+        let buf: Vec<u8> = draw_fuzz_bytes(mut t, 96u64)
+        let pat: Vec<u8> = draw_fuzz_bytes(mut t, 28u64)
+        let host: Vec<u8> = draw_fuzz_bytes(mut t, 24u64)
+
+        let _ = pattern_matches(pat, host)
+        let _ = host_patterns_match_bytes(pat, host)
+        let _ = match_pattern_list(host, pat, true)
+
+        let _ = try query_streaming(buf, host)
+        let _ = try parse_with(buf, ParseRule.allow_unknown_fields(), DefaultAlgorithms.empty(), .None)
+        let _ = try parse_bytes(buf)
+
+        let lit: SshConfigLineIter = SshConfigLineIter.new()
+        loop {
+            let ev_res: Result<Option<SshConfigLine>, SshConfigError> = try lit.next(buf)
+            if ev_res is .Ok(.Some(_)) {
+                continue
+            }
+            break
+        }
+        runs += 1u64
+    }
+    assert runs == 20u64
+}

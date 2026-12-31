@@ -1,0 +1,418 @@
+/// Zero-allocation OpenSSH `ssh_config(5)` line/directive scanner and quote-aware
+/// argument tokenizer over `[u8]`.
+///
+/// Every type in this module is `@derive(Copy, Eq, Show)` (`<= 56` bytes) and
+/// executes with 0 heap allocations (`@budget(max_heap_allocs: 0)` proven).
+namespace ssh_config
+
+/// A single non-empty, non-comment directive line scanned from an SSH config buffer (56 bytes).
+@derive(Copy, Eq, Show)
+pub struct SshConfigLine {
+    /// Keyword byte range (original case, trimmed).
+    pub key: Range
+    /// Argument byte range with `#` trailing comments stripped outside quotes (trimmed).
+    pub args: Range
+    /// Raw argument byte range before `#` comment stripping (used by `ProxyCommand`,
+    /// `RemoteCommand`, `LocalCommand`, `KnownHostsCommand`, `VersionAddendum`, `Match`).
+    pub raw_args: Range
+    /// 1-based line number in the source buffer.
+    pub line: u64
+}
+
+/// Zero-allocation `@derive(Copy)` cursor iterating directive lines in an OpenSSH config (16 bytes).
+///
+/// Skips blank lines and `#` comment lines; supports `key value`, `key=value`,
+/// `key = value`, double-quoted `"..."` arguments, CRLF/LF endings, and UTF-8 BOM on line 1.
+@derive(Copy, Eq, Show)
+pub struct SshConfigLineIter {
+    pub pos: u64
+    pub line: u64
+}
+
+/// Construct a new [[SshConfigLineIter]] at byte offset 0, line 1.
+@inline(always)
+pub fn SshConfigLineIter.new() -> SshConfigLineIter {
+    SshConfigLineIter { pos: 0u64, line: 1u64 }
+}
+
+/// Return current byte offset in the source buffer.
+@inline(always)
+pub fn SshConfigLineIter.position(it: SshConfigLineIter) -> u64 {
+    it.pos
+}
+
+/// Return current 1-based line number.
+@inline(always)
+pub fn SshConfigLineIter.line_no(it: SshConfigLineIter) -> u64 {
+    it.line
+}
+
+/// Find the end of `data[start..end)` before an unquoted `#` comment (0 heap allocs).
+@inline
+pub fn strip_comments_end(data: [u8], start: u64, end: u64) -> u64 {
+    let i: u64 = start
+    let in_quotes: bool = false
+    while i < end {
+        let b: u8 = data[i]
+        if in_quotes {
+            if b == 0x5Cu8 && i + 1u64 < end {
+                // Escaped char inside double quotes does not close quote
+                i += 2u64
+                continue
+            }
+            if b == 0x22u8 {
+                in_quotes = false
+            }
+            i += 1u64
+        } else {
+            if b == 0x22u8 {
+                in_quotes = true
+                i += 1u64
+            } else if b == 0x23u8 {
+                return i
+            } else {
+                i += 1u64
+            }
+        }
+    }
+    end
+}
+
+/// Count unescaped double quotes `"` in `data[start..end)` (0 heap allocs).
+@inline
+pub fn count_unescaped_quotes(data: [u8], start: u64, end: u64) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        let b: u8 = data[i]
+        if b == 0x5Cu8 && i + 1u64 < end {
+            i += 2u64
+        } else if b == 0x22u8 {
+            count += 1u64
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    count
+}
+
+/// Return `true` when `data[start..end)` ends with an unescaped `"` (even number of preceding `\`).
+@inline
+pub fn ends_with_unescaped_quote(data: [u8], start: u64, end: u64) -> bool {
+    if end <= start || data[end - 1u64] != 0x22u8 {
+        return false
+    }
+    let bs: u64 = 0u64
+    let i: u64 = end - 1u64
+    while i > start {
+        i -= 1u64
+        if data[i] == 0x5Cu8 {
+            bs += 1u64
+        } else {
+            break
+        }
+    }
+    (bs & 1u64) == 0u64
+}
+
+/// Advance to the next directive line in `data`, skipping blank lines and `#` comments.
+///
+/// Fails with `SshConfigError.MissingArgument` if a non-empty line has only a keyword with
+/// no separator/argument (matching `ssh2-config`'s `tokenize_line`).
+pub fn SshConfigLineIter.next(
+    mut it: SshConfigLineIter,
+    data: [u8],
+) -> Option<SshConfigLine> fails { SshConfigError } {
+    let n: u64 = data.len()
+
+    // Strip optional UTF-8 BOM at byte 0
+    if it.pos == 0u64 && n >= 3u64 && data[0u64] == 0xEFu8 && data[1u64] == 0xBBu8 && data[2u64] == 0xBFu8 {
+        it.pos = 3u64
+    }
+
+    while it.pos < n {
+        let line_no: u64 = it.line
+        let line_start: u64 = it.pos
+
+        // Scan to LF (0x0A) or EOF
+        let scan: u64 = line_start
+        while scan < n && data[scan] != 0x0Au8 {
+            scan += 1u64
+        }
+        let line_end: u64 = scan
+        if scan < n {
+            it.pos = scan + 1u64
+        } else {
+            it.pos = n
+        }
+        it.line = line_no + 1u64
+
+        // Strip trailing CR (0x0D)
+        if line_end > line_start && data[line_end - 1u64] == 0x0Du8 {
+            line_end -= 1u64
+        }
+
+        // Trim leading/trailing ASCII whitespace
+        let trimmed: Range = trim_range(data, line_start, line_end)
+        if trimmed.is_empty() {
+            continue
+        }
+        // Full-line `#` comment
+        if data[trimmed.start] == 0x23u8 {
+            continue
+        }
+
+        // Parse keyword up to first whitespace or '='
+        let k_start: u64 = trimmed.start
+        let k_end: u64 = k_start
+        while k_end < trimmed.end {
+            let b: u8 = data[k_end]
+            if b == 0x3Du8 || is_ascii_ws(b) {
+                break
+            }
+            k_end += 1u64
+        }
+
+        if k_end >= trimmed.end {
+            fail SshConfigError.MissingArgument { line: line_no }
+        }
+
+        // Skip whitespace and optional '=' separator(s) after keyword
+        let a_start: u64 = k_end
+        while a_start < trimmed.end && is_ascii_ws(data[a_start]) {
+            a_start += 1u64
+        }
+        while a_start < trimmed.end && data[a_start] == 0x3Du8 {
+            a_start += 1u64
+        }
+        while a_start < trimmed.end && is_ascii_ws(data[a_start]) {
+            a_start += 1u64
+        }
+
+        let raw_args: Range = trim_range(data, a_start, trimmed.end)
+        let uncommented_end: u64 = strip_comments_end(data, raw_args.start, raw_args.end)
+        let clean_args: Range = trim_range(data, raw_args.start, uncommented_end)
+
+        return .Some(SshConfigLine {
+            key: Range.new(k_start, k_end),
+            args: clean_args,
+            raw_args: raw_args,
+            line: line_no,
+        })
+    }
+
+    .None
+}
+
+/// Zero-allocation `@derive(Copy)` argument iterator over a directive's `args` range (24 bytes).
+///
+/// Splits whitespace-delimited tokens while keeping double-quoted spans `"..."` intact
+/// (including mixed tokens like `KEY="hello world"`), matching OpenSSH and `ssh2-config`.
+@derive(Copy, Eq, Show)
+pub struct ArgIter {
+    pub pos: u64
+    pub end: u64
+    pub line: u64
+}
+
+/// Construct a new [[ArgIter]] over `range` on `line`.
+@inline(always)
+pub fn ArgIter.new(range: Range, line: u64) -> ArgIter {
+    ArgIter { pos: range.start, end: range.end, line: line }
+}
+
+/// Construct an [[ArgIter]] covering the entire byte slice `data`.
+@inline(always)
+pub fn ArgIter.of_slice(data: [u8], line: u64) -> ArgIter {
+    ArgIter { pos: 0u64, end: data.len(), line: line }
+}
+
+/// Return the raw byte [[Range]] of the next argument token without unquoting (0 heap allocs).
+///
+/// Fails with `SshConfigError.InvalidQuotes` if an opening `"` is unclosed.
+pub fn ArgIter.next_raw(mut it: ArgIter, data: [u8]) -> Option<Range> fails { SshConfigError } {
+    let end: u64 = if it.end <= data.len() { it.end } else { data.len() }
+    let p: u64 = it.pos
+
+    while p < end && is_ascii_ws(data[p]) {
+        p += 1u64
+    }
+    if p >= end {
+        it.pos = end
+        return .None
+    }
+
+    let tok_start: u64 = p
+    let in_quotes: bool = false
+    while p < end {
+        let b: u8 = data[p]
+        if in_quotes {
+            if b == 0x5Cu8 && p + 1u64 < end {
+                p += 2u64
+                continue
+            }
+            if b == 0x22u8 {
+                in_quotes = false
+            }
+            p += 1u64
+        } else if is_ascii_ws(b) {
+            break
+        } else if b == 0x22u8 {
+            in_quotes = true
+            p += 1u64
+        } else {
+            p += 1u64
+        }
+    }
+
+    if in_quotes {
+        fail SshConfigError.InvalidQuotes { line: it.line, offset: tok_start }
+    }
+
+    it.pos = p
+    .Some(Range.new(tok_start, p))
+}
+
+/// Unquote a raw argument token `r` into `out`, returning written byte length (0 heap allocs).
+///
+/// Matches `ssh2-config`'s `unquote_argument` + `unescape_string`: if the token starts with `"`
+/// and ends with an unescaped `"`, strips outer quotes and unescapes `\"`, `\\`, and `\'`
+/// (preserving other `\x` verbatim). Otherwise copies the token bytes verbatim.
+pub fn unquote_range_into(
+    data: [u8],
+    r: Range,
+    mut out: [u8],
+) -> u64 fails { SshConfigError } {
+    let a: u64 = r.start
+    let b: u64 = if r.end <= data.len() { r.end } else { data.len() }
+    let cap: u64 = out.len()
+
+    if b >= a + 2u64 && data[a] == 0x22u8 && ends_with_unescaped_quote(data, a, b) {
+        let inner_start: u64 = a + 1u64
+        let inner_end: u64 = b - 1u64
+        let w: u64 = 0u64
+        let i: u64 = inner_start
+        while i < inner_end {
+            let ch: u8 = data[i]
+            if ch == 0x5Cu8 && i + 1u64 < inner_end {
+                let nxt: u8 = data[i + 1u64]
+                if nxt == 0x22u8 || nxt == 0x5Cu8 || nxt == 0x27u8 {
+                    if w >= cap {
+                        fail SshConfigError.BufferTooSmall { needed: w + 1u64, capacity: cap }
+                    }
+                    out[w] = nxt
+                    w += 1u64
+                    i += 2u64
+                    continue
+                }
+            }
+            if w >= cap {
+                fail SshConfigError.BufferTooSmall { needed: w + 1u64, capacity: cap }
+            }
+            out[w] = ch
+            w += 1u64
+            i += 1u64
+        }
+        return w
+    }
+
+    let len: u64 = if b > a { b - a } else { 0u64 }
+    if len > cap {
+        fail SshConfigError.BufferTooSmall { needed: len, capacity: cap }
+    }
+    let i: u64 = 0u64
+    while i < len {
+        out[i] = data[a + i]
+        i += 1u64
+    }
+    len
+}
+
+/// Read and unquote the next argument into caller's scratch buffer `out` (0 heap allocs).
+pub fn ArgIter.next_into(
+    mut it: ArgIter,
+    data: [u8],
+    mut out: [u8],
+) -> Option<u64> fails { SshConfigError } {
+    let saved: u64 = it.pos
+    let .Some(r) = it.next_raw(data)? else { return .None }
+    let n: u64 = unquote_range_into(data, r, mut out) catch {
+        SshConfigError.BufferTooSmall { needed, capacity } => {
+            it.pos = saved
+            fail SshConfigError.BufferTooSmall { needed: needed, capacity: capacity }
+        },
+        e => fail e,
+    }
+    .Some(n)
+}
+
+/// Unquote a raw argument slice into an owned `str` (matching `ssh2-config` `unquote_argument`).
+pub fn unquote_argument_str(raw: [u8]) -> str {
+    let n: u64 = raw.len()
+    if n >= 2u64 && raw[0u64] == 0x22u8 && ends_with_unescaped_quote(raw, 0u64, n) {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n - 2u64)
+        let i: u64 = 1u64
+        let inner_end: u64 = n - 1u64
+        while i < inner_end {
+            let ch: u8 = raw[i]
+            if ch == 0x5Cu8 && i + 1u64 < inner_end {
+                let nxt: u8 = raw[i + 1u64]
+                if nxt == 0x22u8 || nxt == 0x5Cu8 || nxt == 0x27u8 {
+                    out.push_byte(nxt)
+                    i += 2u64
+                    continue
+                }
+            }
+            out.push_byte(ch)
+            i += 1u64
+        }
+        return out.into_str_lossy()
+    }
+    bytes_to_str(raw)
+}
+
+/// Return the single unquoted byte range when `args` contains exactly 1 token with no
+/// backslash escapes inside double quotes (zero-alloc fast path), or `.None` if 0 tokens,
+/// >1 tokens, or a quoted token containing `\` that needs unescaping.
+@inline
+pub fn single_arg_clean_range(data: [u8], args: Range, line: u64) -> Option<Range> fails { SshConfigError } {
+    let it: ArgIter = ArgIter.new(args, line)
+    let .Some(first) = it.next_raw(data)? else { return .None }
+    let second: Option<Range> = it.next_raw(data)?
+    if second.is_some() {
+        return .None
+    }
+    if first.len() >= 2u64
+        && data[first.start] == 0x22u8
+        && ends_with_unescaped_quote(data, first.start, first.end)
+    {
+        let inner_a: u64 = first.start + 1u64
+        let inner_b: u64 = first.end - 1u64
+        if bytes_contains_byte(data[inner_a..inner_b], 0x5Cu8) {
+            return .None
+        }
+        return .Some(Range.new(inner_a, inner_b))
+    }
+    .Some(first)
+}
+
+/// Return the single unquoted byte range when `args` contains exactly 1 unquoted token without
+/// escapes (zero-alloc fast path for `query_streaming`), or `.None` if 0 or >1 tokens.
+@inline
+pub fn single_arg_raw_range(data: [u8], args: Range, line: u64) -> Option<Range> fails { SshConfigError } {
+    let it: ArgIter = ArgIter.new(args, line)
+    let .Some(first) = it.next_raw(data)? else { return .None }
+    let second: Option<Range> = it.next_raw(data)?
+    if second.is_some() {
+        return .None
+    }
+    // Strip outer quotes if there are no internal escapes
+    if first.len() >= 2u64
+        && data[first.start] == 0x22u8
+        && ends_with_unescaped_quote(data, first.start, first.end)
+    {
+        return .Some(Range.new(first.start + 1u64, first.end - 1u64))
+    }
+    .Some(first)
+}

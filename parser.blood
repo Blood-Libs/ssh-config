@@ -1,0 +1,1494 @@
+/// Complete OpenSSH `ssh_config(5)` & `ssh2-config 0.10.0` parser over `[u8]` and `str`.
+///
+/// Pure sans-I/O implementation (`caps: []`, `0 unsafe`):
+/// - Handles global options preceding the first `Host` / `Match` block (first-match-wins)
+/// - Full `Host` pattern lists (with `!pattern` negation) and `Match` criteria
+/// - Exact OpenSSH value parsers: booleans, ports, `convtime()`, multistate enums,
+///   `ForwardAgent`, `AddKeysToAgent`, `ControlPersist`, `IPQoS`, `LocalForward`,
+///   `RemoteForward`, `DynamicForward`, `SetEnv`, `SendEnv`, `ProxyJump`,
+///   `Algorithms` (`+`, `-`, `^`, set), and optional sans-I/O `~` home expansion
+/// - Strict (`ParseRule.strict()`) vs `ParseRule.allow_unknown_fields()` + `IgnoreUnknown`
+/// - Preserves deprecated/unsupported OpenSSH directives in `unsupported_fields`.
+namespace ssh_config
+
+// ---------------------------------------------------------------------------
+// High-Level Public Entrypoints
+// ---------------------------------------------------------------------------
+
+/// Parse an OpenSSH config `str` in strict mode with OpenSSH `V_10_6_P2` default algorithms.
+pub fn parse(input: str) -> SshConfig fails { SshConfigError } {
+    parse_with(input, ParseRule.strict(), DefaultAlgorithms.openssh(), .None)?
+}
+
+/// Parse an OpenSSH config `[u8]` byte slice in strict mode with OpenSSH default algorithms.
+pub fn parse_bytes(data: [u8]) -> SshConfig fails { SshConfigError } {
+    parse_with(data, ParseRule.strict(), DefaultAlgorithms.openssh(), .None)?
+}
+
+/// Parse an OpenSSH config `[u8]` with explicit [[ParseRule]], [[DefaultAlgorithms]],
+/// and optional sans-I/O `home_dir` for expanding leading `~` / `~/` paths.
+pub fn parse_with(
+    data: [u8],
+    rule: ParseRule,
+    move default_algos: DefaultAlgorithms,
+    move home_dir: Option<str>,
+) -> SshConfig fails { SshConfigError } {
+    let cfg: SshConfig = SshConfig.with_default_algorithms(move default_algos)
+    if home_dir is .Some(h) {
+        cfg.set_home_dir(move h)
+    }
+    cfg.parse_into(data, rule)?
+    cfg
+}
+
+// ---------------------------------------------------------------------------
+// Argument & Value Parsing Helpers
+// ---------------------------------------------------------------------------
+
+/// Collect all unquoted arguments from `args_range` on `line`, validating quote balance.
+priv fn collect_args(data: [u8], args_range: Range, line: u64) -> Vec<str> fails { SshConfigError } {
+    let qcount: u64 = count_unescaped_quotes(data, args_range.start, args_range.end)
+    if (qcount & 1u64) != 0u64 {
+        fail SshConfigError.InvalidQuotes { line: line, offset: args_range.start }
+    }
+    let out: Vec<str> = []
+    let it: ArgIter = ArgIter.new(args_range, line)
+    loop {
+        let .Some(r) = it.next_raw(data)? else { break }
+        out.push(unquote_argument_str(r.slice(data)))
+    }
+    out
+}
+
+/// Require exactly one argument in `args` and return it.
+priv fn require_one_arg(move args: Vec<str>, line: u64) -> str fails { SshConfigError } {
+    if args.is_empty() {
+        fail SshConfigError.MissingArgument { line: line }
+    }
+    if args.len() > 1u64 {
+        fail SshConfigError.UnsupportedValue { line: line }
+    }
+    if args.get_view(0u64) is .Some(s) {
+        return s.to_owned()
+    }
+    fail SshConfigError.MissingArgument { line: line }
+}
+
+/// Require non-empty string list (OpenSSH forbids `none` combined with other entries).
+priv fn parse_nonempty_string_list(move args: Vec<str>, line: u64) -> Vec<str> fails { SshConfigError } {
+    let n: u64 = args.len()
+    if n == 0u64 {
+        fail SshConfigError.MissingArgument { line: line }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if args.get_view(i) is .Some(item) {
+            if item.is_empty() || (n > 1u64 && eq_ignore_ascii_case(item, "none")) {
+                fail SshConfigError.UnsupportedValue { line: line }
+            }
+        }
+        i += 1u64
+    }
+    args
+}
+
+/// Parse a comma-separated single argument (e.g. `ProxyJump jump1,jump2`, `IgnoreUnknown a,b`).
+priv fn parse_comma_list(move args: Vec<str>, line: u64) -> Vec<str> fails { SshConfigError } {
+    let one: str = require_one_arg(move args, line)?
+    let out: Vec<str> = []
+    let b: [u8] = one
+    let n: u64 = b.len()
+    let pos: u64 = 0u64
+    loop {
+        let start: u64 = pos
+        while pos < n && b[pos] != 0x2Cu8 {
+            pos += 1u64
+        }
+        out.push(bytes_to_str(b[start..pos]))
+        if pos >= n {
+            break
+        }
+        pos += 1u64
+    }
+    out
+}
+
+/// Expand leading `~` or `~/` against `home_dir` if configured; preserve `~user/...` verbatim.
+priv fn expand_tilde_path(move raw: str, home_dir: Option<str>) -> str {
+    let b: [u8] = raw
+    let n: u64 = b.len()
+    if n == 0u64 || b[0u64] != 0x7Eu8 {
+        return raw
+    }
+    if n == 1u64 {
+        if home_dir is .Some(h) {
+            return h.clone()
+        }
+        return raw
+    }
+    if b[1u64] == 0x2Fu8 || b[1u64] == 0x5Cu8 {
+        if home_dir is .Some(h) {
+            let rest_start: u64 = 1u64
+            while rest_start < n && (b[rest_start] == 0x2Fu8 || b[rest_start] == 0x5Cu8) {
+                rest_start += 1u64
+            }
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(h.len() + 1u64 + (n - rest_start))
+            out.push_bytes(h)
+            if rest_start < n {
+                if !h.is_empty() && h.byte(h.len() - 1u64) != 0x2Fu8 {
+                    out.push_byte(0x2Fu8)
+                }
+                out.push_bytes(b[rest_start..n])
+            }
+            return out.into_str_lossy()
+        }
+    }
+    raw
+}
+
+/// Parse `ForwardAgent`: `yes`/`true`, `no`/`false`, or socket path / `$ENV_VAR`.
+priv fn parse_forward_agent_value(move args: Vec<str>, line: u64) -> ForwardAgent fails { SshConfigError } {
+    let arg: str = require_one_arg(move args, line)?
+    if eq_ignore_ascii_case(arg, "yes") || eq_ignore_ascii_case(arg, "true") {
+        return .Yes
+    }
+    if eq_ignore_ascii_case(arg, "no") || eq_ignore_ascii_case(arg, "false") {
+        return .No
+    }
+    let b: [u8] = arg
+    if !b.is_empty() && b[0u64] == 0x24u8 { // '$'
+        if b.len() == 1u64 {
+            fail SshConfigError.UnsupportedValue { line: line }
+        }
+        if b[1u64] != 0x7Bu8 { // not '{'
+            let i: u64 = 1u64
+            while i < b.len() {
+                if !is_env_name_byte(b[i]) {
+                    fail SshConfigError.UnsupportedValue { line: line }
+                }
+                i += 1u64
+            }
+        }
+    }
+    .Socket { path: move arg }
+}
+
+/// Parse `AddKeysToAgent`: `yes`/`true`, `no`/`false`, `ask`, `confirm [lifetime]`, or `<lifetime>`.
+priv fn parse_add_keys_to_agent_value(move args: Vec<str>, line: u64) -> AddKeysToAgent fails { SshConfigError } {
+    let n: u64 = args.len()
+    if n == 0u64 {
+        fail SshConfigError.MissingArgument { line: line }
+    }
+    if n > 2u64 {
+        fail SshConfigError.UnsupportedValue { line: line }
+    }
+    let a0: str = if args.get_view(0u64) is .Some(s) { s.to_owned() } else { "" }
+    let has_a1: bool = n == 2u64
+    if eq_ignore_ascii_case(a0, "yes") || eq_ignore_ascii_case(a0, "true") {
+        if has_a1 {
+            fail SshConfigError.UnsupportedValue { line: line }
+        }
+        return .Yes { lifetime_secs: .None }
+    }
+    if eq_ignore_ascii_case(a0, "no") || eq_ignore_ascii_case(a0, "false") {
+        if has_a1 {
+            fail SshConfigError.UnsupportedValue { line: line }
+        }
+        return .No
+    }
+    if eq_ignore_ascii_case(a0, "ask") {
+        if has_a1 {
+            fail SshConfigError.UnsupportedValue { line: line }
+        }
+        return .Ask
+    }
+    if eq_ignore_ascii_case(a0, "confirm") {
+        if !has_a1 {
+            return .Confirm { lifetime_secs: .None }
+        }
+        let a1: str = if args.get_view(1u64) is .Some(s) { s.to_owned() } else { "" }
+        let .Some(secs) = parse_openssh_time_secs(a1) else {
+            fail SshConfigError.ExpectedTime { line: line }
+        }
+        return .Confirm { lifetime_secs: .Some(secs) }
+    }
+    if has_a1 {
+        fail SshConfigError.UnsupportedValue { line: line }
+    }
+    let .Some(secs) = parse_openssh_time_secs(a0) else {
+        fail SshConfigError.ExpectedTime { line: line }
+    }
+    .Yes { lifetime_secs: .Some(secs) }
+}
+
+/// Parse `ControlPersist`: `yes`/`true`, `no`/`false`, or OpenSSH `convtime()`.
+priv fn parse_control_persist_value(move args: Vec<str>, line: u64) -> ControlPersist fails { SshConfigError } {
+    let arg: str = require_one_arg(move args, line)?
+    if bytes_eq(arg, "yes") || bytes_eq(arg, "true") {
+        return .Yes
+    }
+    if bytes_eq(arg, "no") || bytes_eq(arg, "false") {
+        return .No
+    }
+    let .Some(secs) = parse_openssh_time_secs(arg) else {
+        fail SshConfigError.ExpectedTime { line: line }
+    }
+    .Timeout { secs: secs }
+}
+
+/// Return `true` if `b` is a valid OpenSSH `IPQoS` DiffServ name or `0..=255` C integer.
+priv fn is_valid_ipqos_token(b: [u8]) -> bool {
+    if eq_ignore_ascii_case(b, "af11") || eq_ignore_ascii_case(b, "af12") || eq_ignore_ascii_case(b, "af13")
+        || eq_ignore_ascii_case(b, "af21") || eq_ignore_ascii_case(b, "af22") || eq_ignore_ascii_case(b, "af23")
+        || eq_ignore_ascii_case(b, "af31") || eq_ignore_ascii_case(b, "af32") || eq_ignore_ascii_case(b, "af33")
+        || eq_ignore_ascii_case(b, "af41") || eq_ignore_ascii_case(b, "af42") || eq_ignore_ascii_case(b, "af43")
+        || eq_ignore_ascii_case(b, "cs0") || eq_ignore_ascii_case(b, "cs1") || eq_ignore_ascii_case(b, "cs2")
+        || eq_ignore_ascii_case(b, "cs3") || eq_ignore_ascii_case(b, "cs4") || eq_ignore_ascii_case(b, "cs5")
+        || eq_ignore_ascii_case(b, "cs6") || eq_ignore_ascii_case(b, "cs7")
+        || eq_ignore_ascii_case(b, "ef") || eq_ignore_ascii_case(b, "le")
+        || eq_ignore_ascii_case(b, "lowdelay") || eq_ignore_ascii_case(b, "throughput")
+        || eq_ignore_ascii_case(b, "reliability") || eq_ignore_ascii_case(b, "none")
+    {
+        return true
+    }
+    if parse_c_u32(b) is .Some(v) {
+        return v <= 255u32
+    }
+    false
+}
+
+/// Parse `IPQoS`: 1 or 2 DiffServ classes / numbers (`0..=255`).
+priv fn parse_ip_qos_value(move args: Vec<str>, line: u64) -> IpQos fails { SshConfigError } {
+    let n: u64 = args.len()
+    if n == 0u64 {
+        fail SshConfigError.MissingArgument { line: line }
+    }
+    if n > 2u64 {
+        fail SshConfigError.UnsupportedValue { line: line }
+    }
+    let a0: str = if args.get_view(0u64) is .Some(s) { s.to_owned() } else { "" }
+    if !is_valid_ipqos_token(a0) {
+        fail SshConfigError.UnsupportedValue { line: line }
+    }
+    let bulk: Option<str> = if n == 2u64 {
+        let a1: str = if args.get_view(1u64) is .Some(s) { s.to_owned() } else { "" }
+        if !is_valid_ipqos_token(a1) {
+            fail SshConfigError.UnsupportedValue { line: line }
+        }
+        .Some(move a1)
+    } else {
+        .None
+    }
+    IpQos { interactive: move a0, bulk: move bulk }
+}
+
+/// Parse an OpenSSH `host:port` or `[ipv6]:port` forwarding endpoint.
+priv fn parse_forward_host_port(raw: [u8], allow_empty_host: bool) -> Option<(str, u16)> {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return .None
+    }
+    if raw[0u64] == 0x5Bu8 { // '['
+        // Find "]:"
+        let i: u64 = 1u64
+        let close_idx: u64 = 0u64
+        let found: bool = false
+        while i + 1u64 < n {
+            if raw[i] == 0x5Du8 && raw[i + 1u64] == 0x3Au8 {
+                close_idx = i
+                found = true
+                break
+            }
+            if raw[i] == 0x5Bu8 || raw[i] == 0x5Du8 {
+                return .None
+            }
+            i += 1u64
+        }
+        if !found || close_idx <= 1u64 {
+            return .None
+        }
+        let host_slice: [u8] = raw[1u64..close_idx]
+        let port_slice: [u8] = raw[close_idx + 2u64..n]
+        let .Some(port) = parse_ascii_u16(port_slice) else { return .None }
+        return .Some((bytes_to_str(host_slice), port))
+    }
+
+    let .Some(colon) = bytes_rfind_byte(raw, 0x3Au8) else { return .None }
+    let host_slice: [u8] = raw[0u64..colon]
+    let port_slice: [u8] = raw[colon + 1u64..n]
+    if bytes_contains_byte(host_slice, 0x3Au8)
+        || bytes_contains_byte(host_slice, 0x5Bu8)
+        || bytes_contains_byte(host_slice, 0x5Du8)
+    {
+        return .None
+    }
+    if !allow_empty_host && host_slice.is_empty() {
+        return .None
+    }
+    let .Some(port) = parse_ascii_u16(port_slice) else { return .None }
+    .Some((bytes_to_str(host_slice), port))
+}
+
+/// Parse the listening endpoint of a forward directive.
+priv fn parse_forward_listen_arg(raw: [u8]) -> Option<ForwardListen> {
+    if bytes_contains_byte(raw, 0x2Fu8) {
+        return .Some(.UnixSocket { path: bytes_to_str(raw) })
+    }
+    if parse_ascii_u16(raw) is .Some(p) {
+        return .Some(.Port { port: p })
+    }
+    let .Some((host, port)) = parse_forward_host_port(raw, true) else { return .None }
+    .Some(.Host { host: move host, port: port })
+}
+
+/// Parse the destination endpoint of a forward directive.
+priv fn parse_forward_dest_arg(raw: [u8]) -> Option<ForwardDestination> {
+    if bytes_contains_byte(raw, 0x2Fu8) {
+        return .Some(.UnixSocket { path: bytes_to_str(raw) })
+    }
+    let .Some((host, port)) = parse_forward_host_port(raw, false) else { return .None }
+    .Some(.Host { host: move host, port: port })
+}
+
+/// Parse `LocalForward <listen> <destination>`.
+priv fn parse_local_forward_value(move args: Vec<str>, line: u64) -> LocalForward fails { SshConfigError } {
+    if args.len() != 2u64 {
+        fail SshConfigError.InvalidForward { line: line }
+    }
+    let a0: str = if args.get_view(0u64) is .Some(s) { s.to_owned() } else { "" }
+    let a1: str = if args.get_view(1u64) is .Some(s) { s.to_owned() } else { "" }
+    let .Some(listen) = parse_forward_listen_arg(a0) else {
+        fail SshConfigError.InvalidForward { line: line }
+    }
+    let .Some(dest) = parse_forward_dest_arg(a1) else {
+        fail SshConfigError.InvalidForward { line: line }
+    }
+    LocalForward { listen: move listen, destination: move dest }
+}
+
+/// Parse `RemoteForward <listen> [destination]`.
+priv fn parse_remote_forward_value(move args: Vec<str>, line: u64) -> RemoteForward fails { SshConfigError } {
+    let n: u64 = args.len()
+    if n < 1u64 || n > 2u64 {
+        fail SshConfigError.InvalidForward { line: line }
+    }
+    let a0: str = if args.get_view(0u64) is .Some(s) { s.to_owned() } else { "" }
+    let .Some(listen) = parse_forward_listen_arg(a0) else {
+        fail SshConfigError.InvalidForward { line: line }
+    }
+    let dest: Option<ForwardDestination> = if n == 2u64 {
+        let a1: str = if args.get_view(1u64) is .Some(s) { s.to_owned() } else { "" }
+        let .Some(d) = parse_forward_dest_arg(a1) else {
+            fail SshConfigError.InvalidForward { line: line }
+        }
+        .Some(move d)
+    } else {
+        .None
+    }
+    RemoteForward { listen: move listen, destination: move dest }
+}
+
+/// Parse `DynamicForward <listen>`.
+priv fn parse_dynamic_forward_value(move args: Vec<str>, line: u64) -> ForwardListen fails { SshConfigError } {
+    if args.len() != 1u64 {
+        fail SshConfigError.InvalidForward { line: line }
+    }
+    let a0: str = if args.get_view(0u64) is .Some(s) { s.to_owned() } else { "" }
+    let .Some(listen) = parse_forward_listen_arg(a0) else {
+        fail SshConfigError.InvalidForward { line: line }
+    }
+    listen
+}
+
+/// Parse `SetEnv NAME=val ...` into `Vec<EnvPair>` (first pair for a name wins).
+priv fn parse_set_env_value(move args: Vec<str>, line: u64) -> Vec<EnvPair> fails { SshConfigError } {
+    if args.is_empty() {
+        fail SshConfigError.MissingArgument { line: line }
+    }
+    let out: Vec<EnvPair> = []
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        if args.get_view(i) is .Some(item) {
+            let b: [u8] = item
+            let .Some(eq_pos) = bytes_find_byte(b, 0x3Du8, 0u64) else {
+                fail SshConfigError.UnsupportedValue { line: line }
+            }
+            let name_bytes: [u8] = b[0u64..eq_pos]
+            let val_bytes: [u8] = b[eq_pos + 1u64..b.len()]
+            // Keep first occurrence of `name`
+            let dup: bool = false
+            let j: u64 = 0u64
+            while j < out.len() {
+                if out.get_view(j) is .Some(ex) {
+                    if bytes_eq(ex.name, name_bytes) {
+                        dup = true
+                        break
+                    }
+                }
+                j += 1u64
+            }
+            if !dup {
+                out.push(EnvPair {
+                    name: bytes_to_str(name_bytes),
+                    value: unquote_argument_str(val_bytes),
+                })
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Split `Match` arguments according to OpenSSH `argv_split` rules (single & double quotes,
+/// backslash escapes, `#` comments).
+priv fn split_match_args(input: [u8], line: u64) -> Vec<str> fails { SshConfigError } {
+    let out: Vec<str> = []
+    let n: u64 = input.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        while pos < n && is_hspace(input[pos]) {
+            pos += 1u64
+        }
+        if pos >= n || input[pos] == 0x23u8 {
+            break
+        }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let quote: u8 = 0u8
+        while pos < n {
+            let c: u8 = input[pos]
+            pos += 1u64
+            if c == 0x5Cu8 { // '\\'
+                if pos < n {
+                    let nxt: u8 = input[pos]
+                    if nxt == 0x27u8 || nxt == 0x22u8 || nxt == 0x5Cu8 || (quote == 0u8 && nxt == 0x20u8) {
+                        buf.push_byte(nxt)
+                        pos += 1u64
+                        continue
+                    }
+                }
+                buf.push_byte(c)
+            } else if quote == 0u8 && is_hspace(c) {
+                break
+            } else if quote == 0u8 && (c == 0x27u8 || c == 0x22u8) {
+                quote = c
+            } else if quote != 0u8 && c == quote {
+                quote = 0u8
+            } else {
+                buf.push_byte(c)
+            }
+        }
+        if quote != 0u8 {
+            fail SshConfigError.InvalidQuotes { line: line, offset: pos }
+        }
+        out.push(buf.into_str_lossy())
+    }
+    out
+}
+
+/// Check if a criterion name accepts `criterion=argument` syntax in OpenSSH `Match`.
+priv fn is_match_kv_criterion(name: [u8]) -> bool {
+    eq_ignore_ascii_case(name, "host")
+        || eq_ignore_ascii_case(name, "originalhost")
+        || eq_ignore_ascii_case(name, "user")
+        || eq_ignore_ascii_case(name, "localuser")
+        || eq_ignore_ascii_case(name, "localnetwork")
+        || eq_ignore_ascii_case(name, "version")
+        || eq_ignore_ascii_case(name, "tagged")
+        || eq_ignore_ascii_case(name, "command")
+        || eq_ignore_ascii_case(name, "exec")
+}
+
+/// Parse `Match` block criteria (`all`, `canonical`, `final`, `host`, `originalhost`, `user`,
+/// `localuser`, `localnetwork`, `version`, `tagged`, `command`, `sessiontype`, `exec`).
+priv fn parse_match_clauses(move args: Vec<str>, line: u64) -> Vec<MatchClause> fails { SshConfigError } {
+    let clauses: Vec<MatchClause> = []
+    let n: u64 = args.len()
+    let idx: u64 = 0u64
+    let criteria_count: u64 = 0u64
+
+    while idx < n {
+        let tok: str = if args.get_view(idx) is .Some(s) { s.to_owned() } else { "" }
+        idx += 1u64
+        let tb: [u8] = tok
+        if !tb.is_empty() && tb[0u64] == 0x23u8 {
+            break
+        }
+        let negated: bool = false
+        let name_start: u64 = 0u64
+        if !tb.is_empty() && tb[0u64] == 0x21u8 {
+            negated = true
+            name_start = 1u64
+        }
+        let raw_name: [u8] = tb[name_start..tb.len()]
+
+        if eq_ignore_ascii_case(raw_name, "all") {
+            let extra: bool = false
+            if idx < n {
+                if args.get_view(idx) is .Some(nxt) {
+                    if !nxt.is_empty() && nxt.byte(0u64) != 0x23u8 {
+                        extra = true
+                    } else if nxt.is_empty() && idx + 1u64 < n {
+                        extra = true
+                    }
+                }
+            }
+            if criteria_count > 1u64 || extra {
+                fail SshConfigError.MatchAllNotAlone { line: line }
+            }
+            clauses.push(MatchClause.new(.All, negated))
+            break
+        }
+
+        criteria_count += 1u64
+        if eq_ignore_ascii_case(raw_name, "canonical") {
+            clauses.push(MatchClause.new(.Canonical, negated))
+            continue
+        }
+        if eq_ignore_ascii_case(raw_name, "final") {
+            clauses.push(MatchClause.new(.Final, negated))
+            continue
+        }
+
+        // Check for `criterion=argument` form
+        let crit_name: str = ""
+        let crit_arg: str = ""
+        let has_inline: bool = false
+        if bytes_find_byte(raw_name, 0x3Du8, 0u64) is .Some(eq_i) {
+            let lhs: [u8] = raw_name[0u64..eq_i]
+            if is_match_kv_criterion(lhs) {
+                crit_name = to_ascii_lowercase_str(lhs)
+                crit_arg = bytes_to_str(raw_name[eq_i + 1u64..raw_name.len()])
+                has_inline = true
+            }
+        }
+        if !has_inline {
+            crit_name = to_ascii_lowercase_str(raw_name)
+            if idx >= n {
+                fail SshConfigError.MissingMatchArgument { line: line }
+            }
+            crit_arg = if args.get_view(idx) is .Some(s) { s.to_owned() } else { "" }
+            idx += 1u64
+        }
+
+        let ab: [u8] = crit_arg
+        if (!ab.is_empty() && ab[0u64] == 0x23u8)
+            || (ab.is_empty() && !bytes_eq(crit_name, "tagged") && !bytes_eq(crit_name, "command"))
+        {
+            fail SshConfigError.MissingMatchArgument { line: line }
+        }
+
+        let criterion: MatchCriterion = if bytes_eq(crit_name, "host") {
+            .Host { list: move crit_arg }
+        } else if bytes_eq(crit_name, "originalhost") {
+            .OriginalHost { list: move crit_arg }
+        } else if bytes_eq(crit_name, "user") {
+            .User { list: move crit_arg }
+        } else if bytes_eq(crit_name, "localuser") {
+            .LocalUser { list: move crit_arg }
+        } else if bytes_eq(crit_name, "localnetwork") {
+            .LocalNetwork { list: move crit_arg }
+        } else if bytes_eq(crit_name, "version") {
+            .Version { list: move crit_arg }
+        } else if bytes_eq(crit_name, "tagged") {
+            .Tagged { list: move crit_arg }
+        } else if bytes_eq(crit_name, "command") {
+            .Command { list: move crit_arg }
+        } else if bytes_eq(crit_name, "sessiontype") {
+            .SessionType { list: move crit_arg }
+        } else if bytes_eq(crit_name, "exec") {
+            .Exec { command: move crit_arg }
+        } else {
+            fail SshConfigError.UnsupportedMatchCriterion { line: line }
+        }
+        clauses.push(MatchClause.new(move criterion, negated))
+    }
+
+    if clauses.is_empty() {
+        fail SshConfigError.MissingArgument { line: line }
+    }
+    clauses
+}
+
+/// Insert an entry into `list` only if `name` is not already present (first-match-wins).
+priv fn push_unknown_if_absent(mut list: Vec<UnknownFieldEntry>, move name: str, move args: Vec<str>) {
+    let i: u64 = 0u64
+    let n: u64 = list.len()
+    while i < n {
+        if list.get_view(i) is .Some(e) {
+            if bytes_eq(e.name, name) {
+                return
+            }
+        }
+        i += 1u64
+    }
+    list.push(UnknownFieldEntry { name: move name, args: move args })
+}
+
+/// Apply one parsed directive `(field, args)` onto `params` (first-match-wins for scalars &
+/// algorithms; order-preserving accumulation for multi-value directives).
+priv fn apply_field_to_params(
+    mut params: HostParams,
+    field: Field,
+    key_raw: [u8],
+    move args: Vec<str>,
+    defaults: DefaultAlgorithms,
+    home_dir: Option<str>,
+    line: u64,
+) fails { SshConfigError } {
+    match field {
+        .HostName => {
+            let v: str = require_one_arg(move args, line)?
+            if params.host_name.is_none() { params.host_name = .Some(move v) }
+        },
+        .User => {
+            let v: str = require_one_arg(move args, line)?
+            if params.user.is_none() { params.user = .Some(move v) }
+        },
+        .Port => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(p) = parse_ascii_u16(s) else {
+                fail SshConfigError.ExpectedPort { line: line }
+            }
+            if params.port.is_none() { params.port = .Some(p) }
+        },
+        .IdentityFile => {
+            if args.is_empty() {
+                fail SshConfigError.MissingArgument { line: line }
+            }
+            let i: u64 = 0u64
+            let n: u64 = args.len()
+            while i < n {
+                if args.get_view(i) is .Some(p) {
+                    let owned_p: str = p.to_owned()
+                    params.identity_file.push(expand_tilde_path(move owned_p, home_dir))
+                }
+                i += 1u64
+            }
+        },
+        .CertificateFile => {
+            if args.is_empty() {
+                fail SshConfigError.MissingArgument { line: line }
+            }
+            let i: u64 = 0u64
+            let n: u64 = args.len()
+            while i < n {
+                if args.get_view(i) is .Some(p) {
+                    let owned_p: str = p.to_owned()
+                    params.certificate_file.push(expand_tilde_path(move owned_p, home_dir))
+                }
+                i += 1u64
+            }
+        },
+        .IdentitiesOnly => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_bool(s) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.identities_only.is_none() { params.identities_only = .Some(v) }
+        },
+        .PreferredAuthentications => {
+            let v: str = require_one_arg(move args, line)?
+            if params.preferred_authentications.is_none() { params.preferred_authentications = .Some(move v) }
+        },
+        .PubkeyAuthentication => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = PubkeyAuthentication.parse(s) else { fail SshConfigError.UnsupportedValue { line: line } }
+            if params.pubkey_authentication.is_none() { params.pubkey_authentication = .Some(v) }
+        },
+        .PasswordAuthentication => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_bool(s) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.password_authentication.is_none() { params.password_authentication = .Some(v) }
+        },
+        .KbdInteractiveAuthentication => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_bool(s) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.kbd_interactive_authentication.is_none() { params.kbd_interactive_authentication = .Some(v) }
+        },
+        .KbdInteractiveDevices => {
+            let v: str = require_one_arg(move args, line)?
+            if params.kbd_interactive_devices.is_none() { params.kbd_interactive_devices = .Some(move v) }
+        },
+        .AddKeysToAgent => {
+            let v: AddKeysToAgent = parse_add_keys_to_agent_value(move args, line)?
+            if params.add_keys_to_agent.is_none() { params.add_keys_to_agent = .Some(v) }
+        },
+        .IdentityAgent => {
+            let v: str = require_one_arg(move args, line)?
+            if params.identity_agent.is_none() { params.identity_agent = .Some(move v) }
+        },
+        .BatchMode => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_bool(s) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.batch_mode.is_none() { params.batch_mode = .Some(v) }
+        },
+        .GssapiAuthentication => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_bool(s) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.gssapi_authentication.is_none() { params.gssapi_authentication = .Some(v) }
+        },
+        .GssapiDelegateCredentials => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_bool(s) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.gssapi_delegate_credentials.is_none() { params.gssapi_delegate_credentials = .Some(v) }
+        },
+        .HostbasedAuthentication => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_bool(s) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.hostbased_authentication.is_none() { params.hostbased_authentication = .Some(v) }
+        },
+        .NumberOfPasswordPrompts => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_u64_bounded(s, MAX_OPENSSH_UINT) else { fail SshConfigError.ExpectedUnsigned { line: line } }
+            if params.number_of_password_prompts.is_none() { params.number_of_password_prompts = .Some(v) }
+        },
+        .Pkcs11Provider => {
+            let v: str = require_one_arg(move args, line)?
+            if params.pkcs11_provider.is_none() { params.pkcs11_provider = .Some(move v) }
+        },
+        .SecurityKeyProvider => {
+            let v: str = require_one_arg(move args, line)?
+            if params.security_key_provider.is_none() { params.security_key_provider = .Some(move v) }
+        },
+        .RequiredRsaSize => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_u64_bounded(s, MAX_OPENSSH_UINT) else { fail SshConfigError.ExpectedUnsigned { line: line } }
+            if params.required_rsa_size.is_none() { params.required_rsa_size = .Some(v) }
+        },
+        .UseKeychain => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_bool(s) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.use_keychain.is_none() { params.use_keychain = .Some(v) }
+        },
+        .ProxyJump => {
+            let list: Vec<str> = parse_comma_list(move args, line)?
+            if params.proxy_jump.is_none() { params.proxy_jump = .Some(move list) }
+        },
+        .ProxyCommand => {
+            let v: str = require_one_arg(move args, line)?
+            if params.proxy_command.is_none() { params.proxy_command = .Some(move v) }
+        },
+        .ProxyUseFdpass => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_bool(s) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.proxy_use_fdpass.is_none() { params.proxy_use_fdpass = .Some(v) }
+        },
+        .ForwardAgent => {
+            let v: ForwardAgent = parse_forward_agent_value(move args, line)?
+            if params.forward_agent.is_none() { params.forward_agent = .Some(move v) }
+        },
+        .ForwardX11 => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_bool(s) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.forward_x11.is_none() { params.forward_x11 = .Some(v) }
+        },
+        .ForwardX11Timeout => {
+            let s: str = require_one_arg(move args, line)?
+            if !bytes_eq(s, "none") {
+                let .Some(secs) = parse_openssh_time_secs(s) else { fail SshConfigError.ExpectedTime { line: line } }
+                if params.forward_x11_timeout_secs.is_none() { params.forward_x11_timeout_secs = .Some(secs) }
+            }
+        },
+        .ForwardX11Trusted => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_bool(s) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.forward_x11_trusted.is_none() { params.forward_x11_trusted = .Some(v) }
+        },
+        .LocalForward => {
+            let lf: LocalForward = parse_local_forward_value(move args, line)?
+            params.local_forward.push(move lf)
+        },
+        .RemoteForward => {
+            let rf: RemoteForward = parse_remote_forward_value(move args, line)?
+            params.remote_forward.push(move rf)
+        },
+        .DynamicForward => {
+            let df: ForwardListen = parse_dynamic_forward_value(move args, line)?
+            params.dynamic_forward.push(move df)
+        },
+        .ClearAllForwardings => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_bool(s) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.clear_all_forwardings.is_none() { params.clear_all_forwardings = .Some(v) }
+        },
+        .ExitOnForwardFailure => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_bool(s) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.exit_on_forward_failure.is_none() { params.exit_on_forward_failure = .Some(v) }
+        },
+        .GatewayPorts => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_bool(s) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.gateway_ports.is_none() { params.gateway_ports = .Some(v) }
+        },
+        .ControlMaster => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = ControlMaster.parse(s) else { fail SshConfigError.UnsupportedValue { line: line } }
+            if params.control_master.is_none() { params.control_master = .Some(v) }
+        },
+        .ControlPath => {
+            let v: str = require_one_arg(move args, line)?
+            if params.control_path.is_none() { params.control_path = .Some(move v) }
+        },
+        .ControlPersist => {
+            let v: ControlPersist = parse_control_persist_value(move args, line)?
+            if params.control_persist.is_none() { params.control_persist = .Some(v) }
+        },
+        .Ciphers => {
+            let s: str = require_one_arg(move args, line)?
+            let r: AlgorithmsRule = AlgorithmsRule.parse(s, line)?
+            params.ciphers.apply_with_defaults(move r, defaults.ciphers.view_of())
+        },
+        .Macs => {
+            let s: str = require_one_arg(move args, line)?
+            let r: AlgorithmsRule = AlgorithmsRule.parse(s, line)?
+            params.mac.apply_with_defaults(move r, defaults.mac.view_of())
+        },
+        .KexAlgorithms => {
+            let s: str = require_one_arg(move args, line)?
+            let r: AlgorithmsRule = AlgorithmsRule.parse(s, line)?
+            params.kex_algorithms.apply_with_defaults(move r, defaults.kex_algorithms.view_of())
+        },
+        .HostKeyAlgorithms => {
+            let s: str = require_one_arg(move args, line)?
+            let r: AlgorithmsRule = AlgorithmsRule.parse(s, line)?
+            params.host_key_algorithms.apply_with_defaults(move r, defaults.host_key_algorithms.view_of())
+        },
+        .PubkeyAcceptedAlgorithms => {
+            let s: str = require_one_arg(move args, line)?
+            let r: AlgorithmsRule = AlgorithmsRule.parse(s, line)?
+            params.pubkey_accepted_algorithms.apply_with_defaults(move r, defaults.pubkey_accepted_algorithms.view_of())
+        },
+        .CaSignatureAlgorithms => {
+            let s: str = require_one_arg(move args, line)?
+            let r: AlgorithmsRule = AlgorithmsRule.parse(s, line)?
+            params.ca_signature_algorithms.apply_with_defaults(move r, defaults.ca_signature_algorithms.view_of())
+        },
+        .HostbasedAcceptedAlgorithms => {
+            let s: str = require_one_arg(move args, line)?
+            let r: AlgorithmsRule = AlgorithmsRule.parse(s, line)?
+            params.hostbased_accepted_algorithms.apply_with_defaults(move r, defaults.pubkey_accepted_algorithms.view_of())
+        },
+        .StrictHostKeyChecking => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = StrictHostKeyChecking.parse(s) else { fail SshConfigError.UnsupportedValue { line: line } }
+            if params.strict_host_key_checking.is_none() { params.strict_host_key_checking = .Some(v) }
+        },
+        .UserKnownHostsFile => {
+            let list: Vec<str> = parse_nonempty_string_list(move args, line)?
+            if params.user_known_hosts_file.is_none() { params.user_known_hosts_file = .Some(move list) }
+        },
+        .GlobalKnownHostsFile => {
+            let list: Vec<str> = parse_nonempty_string_list(move args, line)?
+            if params.global_known_hosts_file.is_none() { params.global_known_hosts_file = .Some(move list) }
+        },
+        .Compression => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_bool(s) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.compression.is_none() { params.compression = .Some(v) }
+        },
+        .HashKnownHosts => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_bool(s) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.hash_known_hosts.is_none() { params.hash_known_hosts = .Some(v) }
+        },
+        .CheckHostIp => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_bool(s) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.check_host_ip.is_none() { params.check_host_ip = .Some(v) }
+        },
+        .NoHostAuthenticationForLocalhost => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_bool(s) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.no_host_authentication_for_localhost.is_none() {
+                params.no_host_authentication_for_localhost = .Some(v)
+            }
+        },
+        .FingerprintHash => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = FingerprintHash.parse(s) else { fail SshConfigError.UnsupportedValue { line: line } }
+            if params.fingerprint_hash.is_none() { params.fingerprint_hash = .Some(v) }
+        },
+        .UpdateHostKeys => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = YesNoAsk.parse(s) else { fail SshConfigError.UnsupportedValue { line: line } }
+            if params.update_host_keys.is_none() { params.update_host_keys = .Some(v) }
+        },
+        .VerifyHostKeyDns => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = YesNoAsk.parse(s) else { fail SshConfigError.UnsupportedValue { line: line } }
+            if params.verify_host_key_dns.is_none() { params.verify_host_key_dns = .Some(v) }
+        },
+        .VisualHostKey => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_bool(s) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.visual_host_key.is_none() { params.visual_host_key = .Some(v) }
+        },
+        .WarnWeakCrypto => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = WarnWeakCrypto.parse(s) else { fail SshConfigError.UnsupportedValue { line: line } }
+            if params.warn_weak_crypto.is_none() { params.warn_weak_crypto = .Some(v) }
+        },
+        .HostKeyAlias => {
+            let v: str = require_one_arg(move args, line)?
+            if params.host_key_alias.is_none() { params.host_key_alias = .Some(move v) }
+        },
+        .KnownHostsCommand => {
+            let v: str = require_one_arg(move args, line)?
+            if params.known_hosts_command.is_none() { params.known_hosts_command = .Some(move v) }
+        },
+        .RevokedHostKeys => {
+            let list: Vec<str> = parse_nonempty_string_list(move args, line)?
+            if params.revoked_host_keys.is_none() { params.revoked_host_keys = .Some(move list) }
+        },
+        .BindAddress => {
+            let v: str = require_one_arg(move args, line)?
+            if params.bind_address.is_none() { params.bind_address = .Some(move v) }
+        },
+        .BindInterface => {
+            let v: str = require_one_arg(move args, line)?
+            if params.bind_interface.is_none() { params.bind_interface = .Some(move v) }
+        },
+        .AddressFamily => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = AddressFamily.parse(s) else { fail SshConfigError.UnsupportedValue { line: line } }
+            if params.address_family.is_none() { params.address_family = .Some(v) }
+        },
+        .ConnectTimeout => {
+            let s: str = require_one_arg(move args, line)?
+            if !bytes_eq(s, "none") {
+                let .Some(secs) = parse_openssh_time_secs(s) else { fail SshConfigError.ExpectedTime { line: line } }
+                if params.connect_timeout_secs.is_none() { params.connect_timeout_secs = .Some(secs) }
+            }
+        },
+        .ConnectionAttempts => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_u64_bounded(s, MAX_OPENSSH_UINT) else { fail SshConfigError.ExpectedUnsigned { line: line } }
+            if params.connection_attempts.is_none() { params.connection_attempts = .Some(v) }
+        },
+        .ServerAliveInterval => {
+            let s: str = require_one_arg(move args, line)?
+            if !bytes_eq(s, "none") {
+                let .Some(secs) = parse_openssh_time_secs(s) else { fail SshConfigError.ExpectedTime { line: line } }
+                if params.server_alive_interval_secs.is_none() { params.server_alive_interval_secs = .Some(secs) }
+            }
+        },
+        .ServerAliveCountMax => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_u64_bounded(s, MAX_OPENSSH_UINT) else { fail SshConfigError.ExpectedUnsigned { line: line } }
+            if params.server_alive_count_max.is_none() { params.server_alive_count_max = .Some(v) }
+        },
+        .TcpKeepAlive => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = TcpKeepAlive.parse(s) else { fail SshConfigError.UnsupportedValue { line: line } }
+            if params.tcp_keep_alive.is_none() { params.tcp_keep_alive = .Some(v) }
+        },
+        .IpQos => {
+            let v: IpQos = parse_ip_qos_value(move args, line)?
+            if params.ip_qos.is_none() { params.ip_qos = .Some(move v) }
+        },
+        .SetEnv => {
+            let pairs: Vec<EnvPair> = parse_set_env_value(move args, line)?
+            let i: u64 = 0u64
+            let n: u64 = pairs.len()
+            while i < n {
+                if pairs.get_view(i) is .Some(pair) {
+                    let exists: bool = false
+                    let j: u64 = 0u64
+                    while j < params.set_env.len() {
+                        if params.set_env.get_view(j) is .Some(ex) {
+                            if bytes_eq(ex.name, pair.name) {
+                                exists = true
+                                break
+                            }
+                        }
+                        j += 1u64
+                    }
+                    if !exists {
+                        params.set_env.push(pair.to_owned())
+                    }
+                }
+                i += 1u64
+            }
+        },
+        .SendEnv => {
+            if args.is_empty() {
+                fail SshConfigError.MissingArgument { line: line }
+            }
+            let i: u64 = 0u64
+            let n: u64 = args.len()
+            while i < n {
+                if args.get_view(i) is .Some(item) {
+                    if item.is_empty() || bytes_contains_byte(item, 0x3Du8) {
+                        fail SshConfigError.UnsupportedValue { line: line }
+                    }
+                    params.send_env.push(item.to_owned())
+                }
+                i += 1u64
+            }
+        },
+        .RequestTty => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = RequestTty.parse(s) else { fail SshConfigError.UnsupportedValue { line: line } }
+            if params.request_tty.is_none() { params.request_tty = .Some(v) }
+        },
+        .RemoteCommand => {
+            let v: str = require_one_arg(move args, line)?
+            if params.remote_command.is_none() { params.remote_command = .Some(move v) }
+        },
+        .LocalCommand => {
+            let v: str = require_one_arg(move args, line)?
+            if params.local_command.is_none() { params.local_command = .Some(move v) }
+        },
+        .PermitLocalCommand => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_bool(s) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.permit_local_command.is_none() { params.permit_local_command = .Some(v) }
+        },
+        .Include => {
+            if args.is_empty() {
+                fail SshConfigError.MissingArgument { line: line }
+            }
+            let i: u64 = 0u64
+            let n: u64 = args.len()
+            while i < n {
+                if args.get_view(i) is .Some(p) {
+                    params.include_paths.push(p.to_owned())
+                }
+                i += 1u64
+            }
+        },
+        .IgnoreUnknown => {
+            let list: Vec<str> = parse_comma_list(move args, line)?
+            if params.ignore_unknown.is_none() { params.ignore_unknown = .Some(move list) }
+        },
+        .LogLevel => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = LogLevel.parse(s) else { fail SshConfigError.UnsupportedValue { line: line } }
+            if params.log_level.is_none() { params.log_level = .Some(v) }
+        },
+        .SyslogFacility => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = LogFacility.parse(s) else { fail SshConfigError.UnsupportedValue { line: line } }
+            if params.syslog_facility.is_none() { params.syslog_facility = .Some(v) }
+        },
+        .LogVerbose => {
+            let list: Vec<str> = parse_nonempty_string_list(move args, line)?
+            if params.log_verbose.is_none() { params.log_verbose = .Some(move list) }
+        },
+        .SessionType => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = SessionType.parse(s) else { fail SshConfigError.UnsupportedValue { line: line } }
+            if params.session_type.is_none() { params.session_type = .Some(v) }
+        },
+        .CanonicalizeHostname => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = CanonicalizeHostname.parse(s) else { fail SshConfigError.UnsupportedValue { line: line } }
+            if params.canonicalize_hostname.is_none() { params.canonicalize_hostname = .Some(v) }
+        },
+        .CanonicalDomains => {
+            let list: Vec<str> = parse_nonempty_string_list(move args, line)?
+            if params.canonical_domains.is_none() { params.canonical_domains = .Some(move list) }
+        },
+        .CanonicalizeFallbackLocal => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_bool(s) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.canonicalize_fallback_local.is_none() { params.canonicalize_fallback_local = .Some(v) }
+        },
+        .CanonicalizeMaxDots => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_u64_bounded(s, MAX_OPENSSH_UINT) else { fail SshConfigError.ExpectedUnsigned { line: line } }
+            if params.canonicalize_max_dots.is_none() { params.canonicalize_max_dots = .Some(v) }
+        },
+        .Tunnel => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = Tunnel.parse(s) else { fail SshConfigError.UnsupportedValue { line: line } }
+            if params.tunnel.is_none() { params.tunnel = .Some(v) }
+        },
+        .Tag => {
+            let v: str = require_one_arg(move args, line)?
+            if params.tag.is_none() { params.tag = .Some(move v) }
+        },
+        .StdinNull => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_bool(s) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.stdin_null.is_none() { params.stdin_null = .Some(v) }
+        },
+        .ForkAfterAuthentication => {
+            let s: str = require_one_arg(move args, line)?
+            let .Some(v) = parse_ascii_bool(s) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.fork_after_authentication.is_none() { params.fork_after_authentication = .Some(v) }
+        },
+        .RefuseConnection => {
+            let v: str = require_one_arg(move args, line)?
+            if params.refuse_connection.is_none() { params.refuse_connection = .Some(move v) }
+        },
+        .VersionAddendum => {
+            let v: str = require_one_arg(move args, line)?
+            if params.version_addendum.is_none() { params.version_addendum = .Some(move v) }
+        },
+        .XAuthLocation => {
+            let v: str = require_one_arg(move args, line)?
+            if params.x_auth_location.is_none() { params.x_auth_location = .Some(move v) }
+        },
+        .UnsupportedKnown => {
+            let canonical_name: str = to_ascii_lowercase_str(key_raw)
+            push_unknown_if_absent(mut params.unsupported_fields, move canonical_name, move args)
+        },
+        .Host | .Match => {},
+    }
+}
+
+/// Fast zero-`Vec<str>` path for single-argument directives without quote escapes.
+/// Returns `true` if handled directly, or `false` to fall back to `collect_args` + `apply_field_to_params`.
+priv fn try_apply_single_arg_fast(
+    mut params: HostParams,
+    field: Field,
+    v: [u8],
+    defaults: DefaultAlgorithms,
+    home_dir: Option<str>,
+    line: u64,
+) -> bool fails { SshConfigError } {
+    match field {
+        .HostName => {
+            if params.host_name.is_none() { params.host_name = .Some(bytes_to_str(v)) }
+            true
+        },
+        .User => {
+            if params.user.is_none() { params.user = .Some(bytes_to_str(v)) }
+            true
+        },
+        .Port => {
+            let .Some(p) = parse_ascii_u16(v) else { fail SshConfigError.ExpectedPort { line: line } }
+            if params.port.is_none() { params.port = .Some(p) }
+            true
+        },
+        .IdentityFile => {
+            if v.is_empty() { return false }
+            if v[0u64] != 0x7Eu8 || home_dir.is_none() {
+                params.identity_file.push(bytes_to_str(v))
+            } else {
+                params.identity_file.push(expand_tilde_path(bytes_to_str(v), home_dir))
+            }
+            true
+        },
+        .Compression => {
+            let .Some(b) = parse_ascii_bool(v) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.compression.is_none() { params.compression = .Some(b) }
+            true
+        },
+        .IdentitiesOnly => {
+            let .Some(b) = parse_ascii_bool(v) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.identities_only.is_none() { params.identities_only = .Some(b) }
+            true
+        },
+        .PasswordAuthentication => {
+            let .Some(b) = parse_ascii_bool(v) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.password_authentication.is_none() { params.password_authentication = .Some(b) }
+            true
+        },
+        .KbdInteractiveAuthentication => {
+            let .Some(b) = parse_ascii_bool(v) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.kbd_interactive_authentication.is_none() { params.kbd_interactive_authentication = .Some(b) }
+            true
+        },
+        .HashKnownHosts => {
+            let .Some(b) = parse_ascii_bool(v) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.hash_known_hosts.is_none() { params.hash_known_hosts = .Some(b) }
+            true
+        },
+        .ForwardX11 => {
+            let .Some(b) = parse_ascii_bool(v) else { fail SshConfigError.ExpectedBoolean { line: line } }
+            if params.forward_x11.is_none() { params.forward_x11 = .Some(b) }
+            true
+        },
+        .ConnectTimeout => {
+            if !bytes_eq(v, "none") {
+                let .Some(secs) = parse_openssh_time_secs(v) else { fail SshConfigError.ExpectedTime { line: line } }
+                if params.connect_timeout_secs.is_none() { params.connect_timeout_secs = .Some(secs) }
+            }
+            true
+        },
+        .ServerAliveInterval => {
+            if !bytes_eq(v, "none") {
+                let .Some(secs) = parse_openssh_time_secs(v) else { fail SshConfigError.ExpectedTime { line: line } }
+                if params.server_alive_interval_secs.is_none() { params.server_alive_interval_secs = .Some(secs) }
+            }
+            true
+        },
+        .ServerAliveCountMax => {
+            let .Some(n) = parse_ascii_u64_bounded(v, MAX_OPENSSH_UINT) else { fail SshConfigError.ExpectedUnsigned { line: line } }
+            if params.server_alive_count_max.is_none() { params.server_alive_count_max = .Some(n) }
+            true
+        },
+        .ConnectionAttempts => {
+            let .Some(n) = parse_ascii_u64_bounded(v, MAX_OPENSSH_UINT) else { fail SshConfigError.ExpectedUnsigned { line: line } }
+            if params.connection_attempts.is_none() { params.connection_attempts = .Some(n) }
+            true
+        },
+        .TcpKeepAlive => {
+            let .Some(tka) = TcpKeepAlive.parse(v) else { fail SshConfigError.UnsupportedValue { line: line } }
+            if params.tcp_keep_alive.is_none() { params.tcp_keep_alive = .Some(tka) }
+            true
+        },
+        .StrictHostKeyChecking => {
+            let .Some(shk) = StrictHostKeyChecking.parse(v) else { fail SshConfigError.UnsupportedValue { line: line } }
+            if params.strict_host_key_checking.is_none() { params.strict_host_key_checking = .Some(shk) }
+            true
+        },
+        .ControlMaster => {
+            let .Some(cm) = ControlMaster.parse(v) else { fail SshConfigError.UnsupportedValue { line: line } }
+            if params.control_master.is_none() { params.control_master = .Some(cm) }
+            true
+        },
+        .ControlPath => {
+            if params.control_path.is_none() { params.control_path = .Some(bytes_to_str(v)) }
+            true
+        },
+        .ControlPersist => {
+            let cp: ControlPersist = if bytes_eq(v, "yes") || bytes_eq(v, "true") {
+                .Yes
+            } else if bytes_eq(v, "no") || bytes_eq(v, "false") {
+                .No
+            } else {
+                let .Some(secs) = parse_openssh_time_secs(v) else { fail SshConfigError.ExpectedTime { line: line } }
+                .Timeout { secs: secs }
+            }
+            if params.control_persist.is_none() { params.control_persist = .Some(cp) }
+            true
+        },
+        .PubkeyAuthentication => {
+            let .Some(pa) = PubkeyAuthentication.parse(v) else { fail SshConfigError.UnsupportedValue { line: line } }
+            if params.pubkey_authentication.is_none() { params.pubkey_authentication = .Some(pa) }
+            true
+        },
+        .AddressFamily => {
+            let .Some(af) = AddressFamily.parse(v) else { fail SshConfigError.UnsupportedValue { line: line } }
+            if params.address_family.is_none() { params.address_family = .Some(af) }
+            true
+        },
+        .LogLevel => {
+            let .Some(ll) = LogLevel.parse(v) else { fail SshConfigError.UnsupportedValue { line: line } }
+            if params.log_level.is_none() { params.log_level = .Some(ll) }
+            true
+        },
+        .PreferredAuthentications => {
+            if params.preferred_authentications.is_none() { params.preferred_authentications = .Some(bytes_to_str(v)) }
+            true
+        },
+        .BindAddress => {
+            if params.bind_address.is_none() { params.bind_address = .Some(bytes_to_str(v)) }
+            true
+        },
+        .BindInterface => {
+            if params.bind_interface.is_none() { params.bind_interface = .Some(bytes_to_str(v)) }
+            true
+        },
+        .ForwardAgent => {
+            if eq_ignore_ascii_case(v, "yes") || eq_ignore_ascii_case(v, "true") {
+                if params.forward_agent.is_none() { params.forward_agent = .Some(.Yes) }
+                return true
+            }
+            if eq_ignore_ascii_case(v, "no") || eq_ignore_ascii_case(v, "false") {
+                if params.forward_agent.is_none() { params.forward_agent = .Some(.No) }
+                return true
+            }
+            if !v.is_empty() && v[0u64] == 0x24u8 {
+                if v.len() == 1u64 {
+                    fail SshConfigError.UnsupportedValue { line: line }
+                }
+                if v[1u64] != 0x7Bu8 {
+                    let i: u64 = 1u64
+                    while i < v.len() {
+                        if !is_env_name_byte(v[i]) {
+                            fail SshConfigError.UnsupportedValue { line: line }
+                        }
+                        i += 1u64
+                    }
+                }
+            }
+            if params.forward_agent.is_none() { params.forward_agent = .Some(.Socket { path: bytes_to_str(v) }) }
+            true
+        },
+        .Ciphers => {
+            let r: AlgorithmsRule = AlgorithmsRule.parse(v, line)?
+            params.ciphers.apply_with_defaults(move r, defaults.ciphers.view_of())
+            true
+        },
+        .Macs => {
+            let r: AlgorithmsRule = AlgorithmsRule.parse(v, line)?
+            params.mac.apply_with_defaults(move r, defaults.mac.view_of())
+            true
+        },
+        .KexAlgorithms => {
+            let r: AlgorithmsRule = AlgorithmsRule.parse(v, line)?
+            params.kex_algorithms.apply_with_defaults(move r, defaults.kex_algorithms.view_of())
+            true
+        },
+        .HostKeyAlgorithms => {
+            let r: AlgorithmsRule = AlgorithmsRule.parse(v, line)?
+            params.host_key_algorithms.apply_with_defaults(move r, defaults.host_key_algorithms.view_of())
+            true
+        },
+        .PubkeyAcceptedAlgorithms => {
+            let r: AlgorithmsRule = AlgorithmsRule.parse(v, line)?
+            params.pubkey_accepted_algorithms.apply_with_defaults(move r, defaults.pubkey_accepted_algorithms.view_of())
+            true
+        },
+        .CaSignatureAlgorithms => {
+            let r: AlgorithmsRule = AlgorithmsRule.parse(v, line)?
+            params.ca_signature_algorithms.apply_with_defaults(move r, defaults.ca_signature_algorithms.view_of())
+            true
+        },
+        .HostbasedAcceptedAlgorithms => {
+            let r: AlgorithmsRule = AlgorithmsRule.parse(v, line)?
+            params.hostbased_accepted_algorithms.apply_with_defaults(move r, defaults.pubkey_accepted_algorithms.view_of())
+            true
+        },
+        .ProxyJump => {
+            if params.proxy_jump.is_none() {
+                let out: Vec<str> = []
+                let n: u64 = v.len()
+                let pos: u64 = 0u64
+                loop {
+                    let start: u64 = pos
+                    while pos < n && v[pos] != 0x2Cu8 { pos += 1u64 }
+                    out.push(bytes_to_str(v[start..pos]))
+                    if pos >= n { break }
+                    pos += 1u64
+                }
+                params.proxy_jump = .Some(move out)
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Parse `data` and append its parsed `Host` / `Match` clauses into `cfg`.
+pub fn SshConfig.parse_into(
+    mut cfg: SshConfig,
+    data: [u8],
+    rule: ParseRule,
+) fails { SshConfigError } {
+    std.bytes.validate_utf8(data) catch {
+        std.Malformed { .. } => fail SshConfigError.InvalidUtf8 { offset: 0u64 },
+    }
+
+    // OpenSSH global section preceding first Host/Match block.
+    let global_clause: HostClause = HostClause.global(HostParams.empty())
+    let current_clause: HostClause = move global_clause
+    let global_ignore_unknown: Option<Vec<str>> = .None
+    let in_global: bool = true
+
+    let it: SshConfigLineIter = SshConfigLineIter.new()
+    loop {
+        let .Some(ln) = it.next(data)? else { break }
+        let key_bytes: [u8] = ln.key.slice(data)
+
+        // Check if keyword is recognized
+        let maybe_field: Option<Field> = parse_field_keyword(key_bytes)
+        if maybe_field is .Some(field) {
+            match field {
+                .Host => {
+                    let args: Vec<str> = collect_args(data, ln.args, ln.line)?
+                    if args.is_empty() {
+                        fail SshConfigError.MissingArgument { line: ln.line }
+                    }
+                    let pats: Vec<HostPattern> = Vec.with_capacity<HostPattern>(args.len())
+                    let i: u64 = 0u64
+                    let an: u64 = args.len()
+                    while i < an {
+                        if args.get_view(i) is .Some(tok) {
+                            let tb: [u8] = tok
+                            if !tb.is_empty() && tb[0u64] == 0x21u8 {
+                                pats.push(HostPattern.new(bytes_to_str(tb[1u64..tb.len()]), true))
+                            } else {
+                                pats.push(HostPattern.new(tok.to_owned(), false))
+                            }
+                        }
+                        i += 1u64
+                    }
+                    if in_global {
+                        if current_clause.params.ignore_unknown is .Some(iu) {
+                            global_ignore_unknown = .Some(clone_str_vec(iu.view_of()))
+                        }
+                        in_global = false
+                    }
+                    cfg.hosts.push(move current_clause)
+                    let next_params: HostParams = HostParams.empty()
+                    if global_ignore_unknown is .Some(giu) {
+                        next_params.ignore_unknown = .Some(clone_str_vec(giu.view_of()))
+                    }
+                    current_clause = HostClause.new(move pats, move next_params)
+                },
+                .Match => {
+                    let m_args: Vec<str> = split_match_args(ln.raw_args.slice(data), ln.line)?
+                    let m_clauses: Vec<MatchClause> = parse_match_clauses(move m_args, ln.line)?
+                    if in_global {
+                        if current_clause.params.ignore_unknown is .Some(iu) {
+                            global_ignore_unknown = .Some(clone_str_vec(iu.view_of()))
+                        }
+                        in_global = false
+                    }
+                    cfg.hosts.push(move current_clause)
+                    let next_params: HostParams = HostParams.empty()
+                    if global_ignore_unknown is .Some(giu) {
+                        next_params.ignore_unknown = .Some(clone_str_vec(giu.view_of()))
+                    }
+                    current_clause = HostClause.new_match(move m_clauses, move next_params)
+                },
+                _ => {
+                    if !field.takes_command() {
+                        if single_arg_clean_range(data, ln.args, ln.line)? is .Some(sr) {
+                            let handled: bool = try_apply_single_arg_fast(
+                                mut current_clause.params,
+                                field,
+                                sr.slice(data),
+                                cfg.default_algorithms,
+                                cfg.home_dir,
+                                ln.line,
+                            )?
+                            if handled {
+                                continue
+                            }
+                        }
+                    }
+                    let args: Vec<str> = if field.takes_command() {
+                        let cmd_range: Range = if field == .VersionAddendum {
+                            ln.args
+                        } else {
+                            ln.raw_args
+                        }
+                        if cmd_range.is_empty() {
+                            fail SshConfigError.MissingArgument { line: ln.line }
+                        }
+                        let v: Vec<str> = [bytes_to_str(cmd_range.slice(data))]
+                        v
+                    } else {
+                        collect_args(data, ln.args, ln.line)?
+                    }
+                    apply_field_to_params(
+                        mut current_clause.params,
+                        field,
+                        key_bytes,
+                        move args,
+                        cfg.default_algorithms,
+                        cfg.home_dir,
+                        ln.line,
+                    )?
+                },
+            }
+        } else {
+            // Unknown keyword
+            let args: Vec<str> = collect_args(data, ln.args, ln.line)?
+            let ignored: bool = rule.allow_unknown_fields || current_clause.params.is_ignored_unknown(key_bytes)
+            if ignored {
+                push_unknown_if_absent(mut current_clause.params.ignored_fields, bytes_to_str(key_bytes), move args)
+            } else {
+                fail SshConfigError.UnknownField { line: ln.line, key: ln.key }
+            }
+        }
+    }
+
+    cfg.hosts.push(move current_clause)
+}
