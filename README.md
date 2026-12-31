@@ -175,6 +175,27 @@ blood test --engine vm
 blood test --engine native
 ```
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `ssh2-config` 0.10.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`3132184568375326850`), ABBA interleaving, and `5×` liveness gates. Full harness and all 220 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 219-ssh-config Benchmark Workload (OpenSSH `ssh_config(5)` Parse & Multi-Host Query)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 2.123 ms/call | 25.023 ms/call | **Blood 11.79× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2680 KiB | 3824 KiB | -30% |
+| **Native ELF binary** (stripped release) | 256.5 KiB | 549.1 KiB | -53% |
+| **Release build time** (cold) | 3.6s | 8.5s | 2.4× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 3.077 ms/call | N/A (not freestanding) | Only Blood runs freestanding |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 146.6 KiB / **41.4 KiB** | N/A | Freestanding Blood only |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 88.3 KiB / **32.9 KiB** | N/A | Freestanding Blood only |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=31 executed=31 passed=31 failed=0 skipped=0 refused=0` (1.09s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 11.79× faster natively** (`2.123 ms` vs `25.023 ms`) and Blood runs **100% freestanding in WASM32** (`3.077 ms`, `32.9 KiB` `Oz` gz, `0` host imports), whereas `ssh2-config` 0.10.0 fails freestanding `wasm32-unknown-unknown`, with `0 unsafe`, `caps: []`, -53% native ELF, and -30% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## License & Credits
 
 MIT License — see [`LICENSE`](LICENSE) and [`NOTICE.md`](NOTICE.md).
