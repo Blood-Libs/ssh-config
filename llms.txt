@@ -1,0 +1,28 @@
+# ssh-config (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc OpenSSH ssh_config(5) (V_10_6_P2) parser, wildcard pattern matcher, first-match-wins query engine, %h/%p/%r token expander & SshConfigWriter
+
+- Version: v0.1.0
+- Package name: ssh_config
+- Install: `blood pkg add github:Blood-Libs/ssh-config@v0.1.0 --name ssh_config`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/ssh-config
+- Docs: https://blood-libs.github.io/ssh-config/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 2.123 ms vs Rust 25.02 ms (11.79x Rust/Blood)
+- WASM32: Blood 3.077 ms (Rust N/A freestanding)
+- Native ELF: Blood 256.5 KiB vs Rust 549.1 KiB (-53%)
+- Peak RSS: Blood 2680 KiB vs Rust 3824 KiB (-30%)
+
+## Modules (7 source files, 7636 LOC, 43 pub fn)
+- `error.blood` (521 LOC, 21 pub fn, 6 pub types)
+- `lexer.blood` (418 LOC, 7 pub fn, 3 pub types)
+- `parser.blood` (1494 LOC, 3 pub fn, 0 pub types)
+- `pattern.blood` (292 LOC, 5 pub fn, 0 pub types)
+- `query.blood` (1229 LOC, 3 pub fn, 7 pub types)
+- `types.blood` (1700 LOC, 3 pub fn, 35 pub types)
+- `writer.blood` (827 LOC, 1 pub fn, 1 pub types)
