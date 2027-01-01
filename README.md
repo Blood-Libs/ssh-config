@@ -1,8 +1,18 @@
 # `ssh_config` — Pure Blood Zero-Alloc OpenSSH `ssh_config(5)` Parser, Matcher & Query Engine
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/ssh-config@v0.1.0 --name ssh_config` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/ssh-config/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/ssh-config/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/ssh-config@v0.1.0 --name ssh_config`
+> **Docs & Benchmarks:** [blood-libs.github.io/ssh-config/](https://blood-libs.github.io/ssh-config/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Security & Crypto
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 2.123 ms | 25.023 ms | **Blood 11.79× faster** |
+| WASM32 `Oz` gz | 32.9 KiB | N/A (bindgen) | Blood only |
+| Native ELF / RSS | 256.5 KiB / 2680 KiB | 549.1 KiB / 3824 KiB | -53% ELF |
+| LLVM Tests | 31/31 passed (1.09s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, sans-I/O OpenSSH `ssh_config(5)` parser, wildcard/negation pattern matcher,
 first-match-wins query engine, `%`-token expander, zero-allocation streaming resolver, and
